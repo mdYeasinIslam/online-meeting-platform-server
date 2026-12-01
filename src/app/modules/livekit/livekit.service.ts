@@ -6,6 +6,7 @@ export interface JoinCredentials { token: string; serverUrl: string; roomId: str
 export interface RoomProvisioner {
   createRoom(options: { name: string; maxParticipants: number; emptyTimeout: number }): Promise<{ maxParticipants: number }>;
   listParticipants(room: string): Promise<{ identity: string }[]>;
+  removeParticipant?(room: string, identity: string): Promise<unknown>;
 }
 export function liveKitService(config: AppConfig, provisioner?: RoomProvisioner) {
   return async (meeting: { roomId: string; maxParticipants: number }, user: PublicUser): Promise<JoinCredentials> => {
@@ -20,7 +21,7 @@ export function liveKitService(config: AppConfig, provisioner?: RoomProvisioner)
       // LiveKit limit for simultaneous joins; the configured provider must honor it.
       const participants = await rooms.listParticipants(meeting.roomId);
       if (participants.length >= meeting.maxParticipants && !participants.some(participant => participant.identity === user.id)) {
-        throw new HttpError(409, "This meeting is full (7 participants). Try again after someone leaves.");
+        throw new HttpError(409, `This meeting is full (${meeting.maxParticipants} participants). Try again after someone leaves.`);
       }
       const token = new AccessToken(apiKey, apiSecret, { identity: user.id, name: user.displayName, ttl: "60s" });
       // Carry the same limit through join-time room creation/configuration as provisioning.
