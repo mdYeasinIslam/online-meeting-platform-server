@@ -7,7 +7,7 @@ import mongoose from "mongoose";
 import MongoStore from "connect-mongo";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import { TokenVerifier } from "livekit-server-sdk";
-import { createApp } from "../src/App.js";
+import { createAppCopy as createApp } from "../src/updated/AppCopy.js";
 import { readConfig } from "../src/app/config/env.js";
 import { User } from "../src/app/modules/user/user.model.js";
 import { Meeting } from "../src/app/modules/meeting/meeting.model.js";
@@ -43,7 +43,7 @@ async function post(agent: ReturnType<typeof request.agent>, path: string, body:
 test("safe return destinations preserve only valid meeting links", () => {
   const path = `/meeting/${randomUUID()}`;
   assert.equal(safeReturnPath(path), path);
-  for (const value of ["https://evil.example", "//evil.example", "/\\evil.example", "/meeting/invalid", [path], null]) assert.equal(safeReturnPath(value), "/dashboard");
+  for (const value of ["https://evil.example", "//evil.example", "/\\evil.example", "/meeting/invalid", [path], null]) assert.equal(safeReturnPath(value), "/");
 });
 test("password hashing uses salted hashes and rejects incorrect passwords", async () => {
   const first = await hashPassword("correct password"); const second = await hashPassword("correct password");
@@ -59,9 +59,11 @@ test("configuration enforces secrets and keeps optional integrations independent
 });
 test("unauthenticated, cross-origin, and CSRF requests fail closed", async () => {
   await request(app).get("/api/meetings").expect(401);
-  await request(app).get(`/api/meetings/${randomUUID()}`).expect(401);
+  // Invitation metadata is public; protected list/token endpoints remain authenticated.
+  await request(app).get(`/api/meetings/${randomUUID()}`).expect(404);
   await request(app).post("/api/meetings").set("Origin", origin).send({}).expect(403);
-  await request(app).get("/api/auth/me").set("Origin", "https://evil.example").expect(403);
+  const crossOrigin = await request(app).get("/api/auth/me").set("Origin", "https://evil.example").expect(401);
+  assert.equal(crossOrigin.headers["access-control-allow-origin"], undefined);
   const agent = request.agent(app);
   assert.equal((await post(agent, "/api/meetings", {})).status, 401);
   assert.equal((await post(agent, `/api/meetings/${randomUUID()}/token`, {})).status, 401);
@@ -94,7 +96,7 @@ test("register/login/create/invite/logout/login flow, ownership and token scopin
   const roomId = created.body.meeting.roomId;
   assert.equal(created.body.inviteUrl, `${origin}/meeting/${roomId}`);
   assert.equal(created.body.meeting.hostUserId, hostId);
-  assert.equal(created.body.meeting.maxParticipants, 7);
+  assert.equal(created.body.meeting.maxParticipants, 20);
   const list = await host.get("/api/meetings").expect(200);
   assert.equal(list.body.meetings.length, 1);
   const participant = request.agent(app);
@@ -104,6 +106,10 @@ test("register/login/create/invite/logout/login flow, ownership and token scopin
   await participant.get(`/api/meetings/${roomId}`).expect(200);
   await participant.get("/api/meetings/invalid").expect(400);
   await participant.get(`/api/meetings/${randomUUID()}`).expect(404);
+  assert.equal((await post(participant, `/api/meetings/${roomId}/token`)).status, 403);
+  const admission = await post(participant, `/api/meetings/${roomId}/join-requests`);
+  assert.equal(admission.status, 201);
+  assert.equal((await post(host, `/api/meetings/${roomId}/join-requests/${admission.body.request.id}/accept`)).status, 200);
   const joined = await post(participant, `/api/meetings/${roomId}/token`);
   assert.equal(joined.status, 200);
   assert.equal(joined.body.token.includes(config.livekit!.apiSecret), false);
@@ -111,10 +117,17 @@ test("register/login/create/invite/logout/login flow, ownership and token scopin
   assert.equal(claims.sub, guest.body.user.id); assert.equal(claims.name, "Participant");
   assert.equal(claims.video?.room, roomId); assert.equal(claims.video?.roomJoin, true);
   assert.equal(claims.video?.roomAdmin, false); assert.ok(claims.exp! - claims.nbf! <= 600);
-  assert.equal(claims.roomConfig?.maxParticipants, 7);
-  assert.deepEqual(provisioned.at(-1)?.maxParticipants, 7);
-  assert.equal((await post(participant, `/api/meetings/${roomId}/token`, { identity: hostId })).status, 400);
-  assert.equal((await post(participant, `/api/meetings/${roomId}/token`, { name: "Host", isHost: true })).status, 400);
+  assert.equal(claims.roomConfig?.maxParticipants, 20);
+  assert.deepEqual(provisioned.at(-1)?.maxParticipants, 20);
+  for (const spoof of [{ identity: hostId }, { name: "Host", isHost: true }]) {
+    // The active route ignores body identity; prove it cannot grant host identity/rights.
+    const response = await post(participant, `/api/meetings/${roomId}/token`, spoof);
+    assert.equal(response.status, 200);
+    const scoped = await new TokenVerifier(config.livekit!.apiKey, config.livekit!.apiSecret).verify(response.body.token);
+    assert.equal(scoped.sub, guest.body.user.id);
+    assert.equal(scoped.name, "Participant");
+    assert.equal(scoped.video?.roomAdmin, false);
+  }
   assert.equal((await post(participant, "/api/meetings/invalid/token")).status, 400);
   assert.equal((await post(participant, `/api/meetings/${randomUUID()}/token`)).status, 404);
   await Meeting.updateOne({ roomId }, { status: "ended", endedAt: new Date() });

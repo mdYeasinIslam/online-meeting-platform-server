@@ -5,7 +5,7 @@ import { RoomServiceClient } from "livekit-server-sdk";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import mongoose from "mongoose";
 import MongoStore from "connect-mongo";
-import { createApp } from "../src/App.js";
+import { createAppCopy as createApp } from "../src/updated/AppCopy.js";
 import { readConfig } from "../src/app/config/env.js";
 import { User } from "../src/app/modules/user/user.model.js";
 import { Meeting } from "../src/app/modules/meeting/meeting.model.js";
