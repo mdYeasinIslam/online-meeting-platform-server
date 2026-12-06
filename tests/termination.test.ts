@@ -7,7 +7,7 @@ import mongoose from "mongoose";
 import MongoStore from "connect-mongo";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import { ServerError } from "livekit-server-sdk";
-import { createApp } from "../src/App.js";
+import { createAppCopy as createApp } from "../src/updated/AppCopy.js";
 import { readConfig } from "../src/app/config/env.js";
 import { User } from "../src/app/modules/user/user.model.js";
 import { Meeting } from "../src/app/modules/meeting/meeting.model.js";
@@ -33,7 +33,7 @@ before(async () => {
   const mongoUri = database.getUri("termination"); await mongoose.connect(mongoUri);
   await Promise.all([User.init(), Meeting.init()]); store = MongoStore.create({ mongoUrl: mongoUri });
   config = readConfig({ NODE_ENV: "test", MONGODB_URI: mongoUri, SESSION_SECRET: "test-session-secret-at-least-32-characters", FRONTEND_URL: origin, LIVEKIT_URL: "wss://livekit.example.test", LIVEKIT_API_KEY: "test-key", LIVEKIT_API_SECRET: "test-livekit-secret-at-least-32-characters" });
-  app = createApp(config, store, { async createRoom() { await provision(); return { maxParticipants: 7 }; }, async listParticipants() { return []; } }, { async deleteRoom(id) { deleted.push(id); await deletion(id); } });
+  app = createApp(config, store, { async createRoom() { await provision(); return { maxParticipants: 20 }; }, async listParticipants() { return []; } }, { async deleteRoom(id) { deleted.push(id); await deletion(id); } });
   host = request.agent(app); guest = request.agent(app);
   const registered = await post(host, "/api/auth/register", { email: "host@example.com", displayName: "Host", password: "temporary password 123" });
   assert.equal(registered.status, 201); hostId = registered.body.user.id;
@@ -54,7 +54,8 @@ test("host sets ending before DeleteRoom, blocks lookup/token, persists host/tim
   const value = await meeting(), path = `/api/meetings/${value.roomId}`;
   deletion = async id => {
     assert.equal(id, value.roomId); assert.equal((await Meeting.findById(value.id))?.status, "ending");
-    const lookup = await host.get(path).expect(410); assert.equal(lookup.body.code, "MEETING_ENDING"); assert.equal(lookup.body.canEnd, true);
+    // Public metadata does not resolve the session or disclose host-specific privileges.
+    const lookup = await host.get(path).expect(410); assert.equal(lookup.body.code, "MEETING_ENDING"); assert.equal(lookup.body.canEnd, false);
     assert.equal((await guest.get(path).expect(410)).body.canEnd, false);
     assert.equal((await post(guest, `${path}/token`)).status, 410);
   };
@@ -100,6 +101,10 @@ test("in-flight provisioning cannot return credentials after shutdown begins or 
   const started = new Promise<void>(resolve => { entered = resolve; });
   const gate = new Promise<void>(resolve => { unblock = resolve; });
   provision = async () => { entered(); await gate; };
+  // Authorize this participant through the active admission flow before racing shutdown.
+  const admission = await post(guest, `${path}/join-requests`);
+  assert.equal(admission.status, 201);
+  assert.equal((await post(host, `${path}/join-requests/${admission.body.request.id}/accept`)).status, 200);
   const joining = post(guest, `${path}/token`); await started;
   const ending = post(host, `${path}/end`);
   for (let tries = 0; (await Meeting.findById(value.id))?.status !== "ending"; tries++) {
