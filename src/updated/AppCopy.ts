@@ -10,14 +10,30 @@ import { meetingRoutesCopy } from "../app/modules/meeting/updated/meeting.routes
 import type { RoomProvisioner } from "../app/modules/livekit/livekit.service.js";
 import type { RoomTerminator } from "../app/modules/livekit/room-termination.js";
 import { errorHandler, HttpError } from "../app/shared/errors.js";
+import { readRecordingConfigCopy } from "../app/modules/meeting/updated/recording-configCopy.js";
+import { recordingProviderCopy } from "../app/modules/meeting/updated/recording-providerCopy.js";
+import { RecordingServiceCopy } from "../app/modules/meeting/updated/recording-serviceCopy.js";
+import { recordingLibraryRoutesCopy } from "../app/modules/meeting/updated/recording.routesCopy.js";
+import { recordingWebhookCopy } from "../app/modules/meeting/updated/recording-webhookCopy.js";
 
 export function createAppCopy(
   config: AppConfig,
   store: Store,
   provisioner?: RoomProvisioner,
   terminator?: RoomTerminator,
+  recordingService?: RecordingServiceCopy,
 ) {
+  const recordingConfig = readRecordingConfigCopy();
+  const recordings =
+    recordingService ??
+    new RecordingServiceCopy(
+      recordingConfig,
+      recordingConfig && config.livekit
+        ? recordingProviderCopy(config, recordingConfig)
+        : undefined,
+    );
   const app = express();
+  app.locals.recordings = recordings;
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
   app.use(helmet());
@@ -30,6 +46,12 @@ export function createAppCopy(
       ],
       credentials: true,
     }),
+  );
+  // LiveKit signs the raw body. This route uses provider authentication rather
+  // than browser cookies/CSRF, and must precede the JSON parser.
+  app.use(
+    "/webhooks/livekit/recordings",
+    recordingWebhookCopy(config, recordings),
   );
   app.use(express.json());
   app.get("/health", (_req, res) => res.json({ status: "ok" }));
@@ -56,7 +78,11 @@ export function createAppCopy(
   app.use(passport.initialize());
   app.use("/api", csrfProtection(config.frontendOrigin));
   app.use("/api/auth", authRoutes(config, passport));
-  app.use("/api/meetings", meetingRoutesCopy(config, provisioner, terminator));
+  app.use(
+    "/api/meetings",
+    meetingRoutesCopy(config, provisioner, terminator, recordings),
+  );
+  app.use("/api/recordings", recordingLibraryRoutesCopy(recordings));
   app.use((_req, _res, next) =>
     next(new HttpError(404, "Endpoint not found.")),
   );

@@ -9,11 +9,12 @@ import connectDB from "../app/config/database.js";
 import { User } from "../app/modules/user/user.model.js";
 import { Meeting } from "../app/modules/meeting/meeting.model.js";
 import { JoinRequestCopy } from "../app/modules/meeting/updated/join-request.modelCopy.js";
+import { RecordingCopy, RecordingBudgetCopy } from "../app/modules/meeting/updated/recording.modelCopy.js";
 
 async function main() {
   const config = readConfig();
   await connectDB(config.mongoUri);
-  await Promise.all([User.init(), Meeting.init(), JoinRequestCopy.init(), ConversationEventCopy.init()]);
+  await Promise.all([User.init(), Meeting.init(), JoinRequestCopy.init(), ConversationEventCopy.init(), RecordingCopy.init(), RecordingBudgetCopy.init()]);
   const store = MongoStore.create({
     mongoUrl: config.mongoUri,
     collectionName: "sessions",
@@ -22,7 +23,9 @@ async function main() {
   });
   store.on("error", () => console.error("Session database unavailable."));
   await store.collectionP;
-  const server = http.createServer(createAppCopy(config, store));
+  const app = createAppCopy(config, store);
+  const server = http.createServer(app);
+  app.locals.recordings.startSupervisor();
   server.listen(config.port, () =>
     console.info(
       `API is listening on port ${config.port}; Google ${config.google ? "enabled" : "not configured"}; LiveKit ${config.livekit ? "configured" : "not configured"}.`,
@@ -32,10 +35,13 @@ async function main() {
   const shutdown = () => {
     if (closing) return;
     closing = true;
+    app.locals.recordings.close();
+    // Start stopping capture immediately; an open SSE connection must not delay it.
+    const recordingShutdown = app.locals.recordings.shutdown().catch(() => console.error("Recording shutdown needs provider verification."));
     const timeout = setTimeout(() => process.exit(1), 10_000);
     timeout.unref();
     server.close(() => {
-      void Promise.all([store.close(), mongoose.disconnect()]).then(() =>
+      void recordingShutdown.then(() => Promise.all([store.close(), mongoose.disconnect()])).then(() =>
         process.exit(0),
       );
     });
