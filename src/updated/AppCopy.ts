@@ -24,7 +24,14 @@ export function createAppCopy(
   recordingService?: RecordingServiceCopy,
 ) {
   const recordingConfig = readRecordingConfigCopy();
-  const recordings = recordingService ?? new RecordingServiceCopy(recordingConfig, recordingConfig && config.livekit ? recordingProviderCopy(config, recordingConfig) : undefined);
+  const recordings =
+    recordingService ??
+    new RecordingServiceCopy(
+      recordingConfig,
+      recordingConfig && config.livekit
+        ? recordingProviderCopy(config, recordingConfig)
+        : undefined,
+    );
   const app = express();
   app.locals.recordings = recordings;
   app.disable("x-powered-by");
@@ -42,7 +49,10 @@ export function createAppCopy(
   );
   // LiveKit signs the raw body. This route uses provider authentication rather
   // than browser cookies/CSRF, and must precede the JSON parser.
-  app.use("/webhooks/livekit/recordings", recordingWebhookCopy(config, recordings));
+  app.use(
+    "/webhooks/livekit/recordings",
+    recordingWebhookCopy(config, recordings),
+  );
   app.use(express.json());
   app.get("/health", (_req, res) => res.json({ status: "ok" }));
   app.use("/api", (_req, res, next) => {
@@ -68,7 +78,10 @@ export function createAppCopy(
   app.use(passport.initialize());
   app.use("/api", csrfProtection(config.frontendOrigin));
   app.use("/api/auth", authRoutes(config, passport));
-  app.use("/api/meetings", meetingRoutesCopy(config, provisioner, terminator, recordings));
+  app.use(
+    "/api/meetings",
+    meetingRoutesCopy(config, provisioner, terminator, recordings),
+  );
   app.use("/api/recordings", recordingLibraryRoutesCopy(recordings));
   app.use((_req, _res, next) =>
     next(new HttpError(404, "Endpoint not found.")),
