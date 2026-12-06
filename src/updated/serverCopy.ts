@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { ConversationEventCopy } from "../app/modules/meeting/updated/conversation.modelCopy.js";
 import http from "node:http";
 import mongoose from "mongoose";
 import MongoStore from "connect-mongo";
@@ -12,7 +13,7 @@ import { JoinRequestCopy } from "../app/modules/meeting/updated/join-request.mod
 async function main() {
   const config = readConfig();
   await connectDB(config.mongoUri);
-  await Promise.all([User.init(), Meeting.init(), JoinRequestCopy.init()]);
+  await Promise.all([User.init(), Meeting.init(), JoinRequestCopy.init(), ConversationEventCopy.init()]);
   const store = MongoStore.create({
     mongoUrl: config.mongoUri,
     collectionName: "sessions",

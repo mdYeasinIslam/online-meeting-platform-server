@@ -7,7 +7,7 @@ const schema = new Schema({
   userId: { type: String, default: null },
   participantType: { type: String, enum: ["authenticated", "guest"], required: true },
   secretHash: { type: String, default: null, select: false },
-  status: { type: String, enum: ["pending", "accepted", "rejected", "cancelled", "expired"], default: "pending", required: true },
+  status: { type: String, enum: ["pending", "accepted", "rejected", "cancelled", "expired", "revoked"], default: "pending", required: true },
   expiresAt: { type: Date, required: true },
   respondedAt: { type: Date, default: null },
 }, { timestamps: true });

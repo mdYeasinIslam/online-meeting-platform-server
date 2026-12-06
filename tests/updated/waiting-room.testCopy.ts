@@ -58,7 +58,7 @@ test("guest request is private, requires host approval, and receives scoped cred
   assert.equal((await post(host, `/api/meetings/${meeting.roomId}/join-requests/${requestId}/accept`)).status, 200);
   const accepted = await anonymous.get(`/api/meetings/${meeting.roomId}/join-requests/${requestId}`).set("X-Join-Secret", created.body.secret).expect(200);
   assert.equal(accepted.body.request.status, "accepted"); assert.equal(accepted.body.credentials.roomId, meeting.roomId); assert.equal(typeof accepted.body.credentials.token, "string");
-  assert.equal((await anonymous.get(`/api/meetings/${meeting.roomId}/join-requests/${requestId}`).expect(403)).body.credentials, undefined);
+  assert.equal((await request.agent(app).get(`/api/meetings/${meeting.roomId}/join-requests/${requestId}`).expect(403)).body.credentials, undefined);
   const payload = JSON.parse(Buffer.from(accepted.body.credentials.token.split(".")[1], "base64url").toString());
   assert.match(payload.sub, /^guest_/); assert.equal(payload.name, "Guest One");
 });

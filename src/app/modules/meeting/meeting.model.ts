@@ -28,6 +28,7 @@ const meetingSchema = new Schema(
       // max: 7,
       required: true,
     },
+    conversationSequence: { type: Number, default: 0, min: 0 },
     endedAt: { type: Date, default: null },
     endedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
     operationLease: {
