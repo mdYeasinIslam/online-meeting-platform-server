@@ -6,6 +6,8 @@ const schema = new Schema({
   displayName: { type: String, required: true, maxlength: 50 },
   userId: { type: String, default: null },
   participantType: { type: String, enum: ["authenticated", "guest"], required: true },
+  // Acknowledges the meeting recording policy notice, never a per-recording consent.
+  recordingNoticeAcknowledgedAt: { type: Date, default: null },
   secretHash: { type: String, default: null, select: false },
   status: { type: String, enum: ["pending", "accepted", "rejected", "cancelled", "expired", "revoked"], default: "pending", required: true },
   expiresAt: { type: Date, required: true },

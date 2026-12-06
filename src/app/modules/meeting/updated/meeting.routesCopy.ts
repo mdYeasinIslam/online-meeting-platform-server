@@ -1,7 +1,9 @@
 import { Router } from "express";
-import { RoomServiceClient } from "livekit-server-sdk";
+import { DataPacket_Kind, RoomServiceClient, TrackSource } from "livekit-server-sdk";
 import { conversationRoutesCopy } from "./conversation.routesCopy.js";
 import { ConversationEventCopy } from "./conversation.modelCopy.js";
+import type { RecordingServiceCopy } from "./recording-serviceCopy.js";
+import { meetingRecordingRoutesCopy } from "./recording.routesCopy.js";
 import { rateLimit } from "express-rate-limit";
 import {
   createHash,
@@ -42,8 +44,12 @@ const guestInput = z
   .object({
     displayName: z.string().trim().min(1).max(50),
     requestKey: z.string().regex(/^[a-f0-9]{64}$/),
+    recordingNoticeAcknowledged: z.literal(true).optional(),
   })
   .strict();
+// Ignore legacy client fields (such as spoofable identity/isHost flags); only
+// the explicit notice bit is ever used by the server.
+const noticeInput = z.object({ recordingNoticeAcknowledged: z.literal(true).optional() });
 const credentialsUser = (id: string, displayName: string) => ({
   id,
   displayName,
@@ -82,10 +88,18 @@ export function meetingRoutesCopy(
   config: AppConfig,
   provisioner?: RoomProvisioner,
   terminator?: RoomTerminator,
+  recordings?: RecordingServiceCopy,
 ) {
   const router = Router();
   const join = liveKitService(config, provisioner);
-  const end = endMeetingService(roomTermination(config, terminator));
+  const terminate = roomTermination(config, terminator);
+  const end = endMeetingService(async roomId => {
+    // EndMeeting owns the lifecycle lease here. A provider failure must not trap
+    // everyone in a room; DeleteRoom still stops room composite Egress.
+    try { await recordings?.stopRoom(roomId, "meeting-ended"); }
+    catch { console.error("Recording stop awaiting provider reconciliation."); }
+    await terminate(roomId);
+  });
   const requestLimit = rateLimit({
     windowMs: 60_000,
     limit: 12,
@@ -158,6 +172,7 @@ export function meetingRoutesCopy(
     });
   });
   router.use("/:roomId/conversation", conversationRoutesCopy());
+  if (recordings) router.use("/:roomId/recordings", meetingRecordingRoutesCopy(recordings));
   // Public metadata contains no participant or private user data.
   router.get("/:roomId", async (req, res) => {
     validateRoomId(req.params.roomId);
@@ -198,12 +213,22 @@ export function meetingRoutesCopy(
       validateRoomId(req.params.roomId);
       const meeting = await requireActive(req.params.roomId);
       const authenticated = req.authUser;
+      const recordingNoticeAcknowledged = authenticated
+        ? noticeInput.parse(req.body).recordingNoticeAcknowledged === true
+        : guestInput.parse(req.body).recordingNoticeAcknowledged === true;
       // Host may immediately request a normal LiveKit credential for their own meeting.
-      if (authenticated?.id === meeting.hostUserId.toString())
+      if (authenticated?.id === meeting.hostUserId.toString()) {
+        if (recordingNoticeAcknowledged) await Meeting.updateOne({ roomId: req.params.roomId, hostUserId: authenticated.id }, { $set: { recordingNoticeAcknowledgedAt: new Date() } });
         return res.json({ host: true });
+      }
       if (!authenticated && req.session.guestMeetingAdmissions?.[req.params.roomId]) {
         const previous = await JoinRequestCopy.findOne({ _id: req.session.guestMeetingAdmissions[req.params.roomId], meetingId: req.params.roomId, userId: null, participantType: "guest", $or: [{ status: "accepted" }, { status: "pending", expiresAt: { $gt: new Date() } }] });
-        if (previous) return res.json({ request: safeRequest(previous), secret: null, reused: true });
+        if (previous) {
+          if (recordingNoticeAcknowledged && !previous.recordingNoticeAcknowledgedAt) {
+            previous.recordingNoticeAcknowledgedAt = new Date(); await previous.save();
+          }
+          return res.json({ request: safeRequest(previous), secret: null, reused: true });
+        }
       }
       const guest = authenticated ? undefined : guestInput.parse(req.body);
       const displayName = authenticated?.displayName ?? guest!.displayName;
@@ -221,10 +246,14 @@ export function meetingRoutesCopy(
           userId: authenticated.id,
            $or: [{ status: "accepted" }, { status: "pending", expiresAt: { $gt: new Date() } }],
         }).select("+secretHash");
-        if (prior)
+        if (prior) {
+          if (recordingNoticeAcknowledged && !prior.recordingNoticeAcknowledgedAt) {
+            prior.recordingNoticeAcknowledgedAt = new Date(); await prior.save();
+          }
           return res
             .status(200)
             .json({ request: safeRequest(prior), secret: null, reused: true });
+        }
       }
       const secret = guest?.requestKey ?? randomBytes(32).toString("hex");
       if (!authenticated) {
@@ -235,6 +264,9 @@ export function meetingRoutesCopy(
            $or: [{ status: "accepted" }, { status: "pending", expiresAt: { $gt: new Date() } }],
         }).select("+secretHash");
         if (duplicate) {
+          if (recordingNoticeAcknowledged && !duplicate.recordingNoticeAcknowledgedAt) {
+            duplicate.recordingNoticeAcknowledgedAt = new Date(); await duplicate.save();
+          }
           await rememberGuestAdmission(req, req.params.roomId, String(duplicate._id));
           return res.status(200).json({ request: safeRequest(duplicate), secret, reused: true });
         }
@@ -248,6 +280,7 @@ export function meetingRoutesCopy(
           displayName,
           userId: authenticated?.id ?? null,
           participantType: authenticated ? "authenticated" : "guest",
+          recordingNoticeAcknowledgedAt: recordingNoticeAcknowledged ? new Date() : null,
           secretHash: hash(secret),
           status: "pending",
           expiresAt: new Date(Date.now() + 30 * 60_000),
@@ -408,16 +441,20 @@ export function meetingRoutesCopy(
           "HOST_REQUIRED",
         );
       const status = decision === "accept" ? "accepted" : "rejected";
-      const record = await JoinRequestCopy.findOneAndUpdate(
-        {
-          _id: req.params.requestId,
-          meetingId: req.params.roomId,
-          status: "pending",
-          expiresAt: { $gt: new Date() },
-        },
-        { $set: { status, respondedAt: new Date() } },
-        { new: true },
-      );
+      const decide = async () => {
+        await requireActive(String(req.params.roomId));
+        return JoinRequestCopy.findOneAndUpdate(
+          {
+            _id: req.params.requestId,
+            meetingId: req.params.roomId,
+            status: "pending",
+            expiresAt: { $gt: new Date() },
+          },
+          { $set: { status, respondedAt: new Date() } },
+          { new: true },
+        );
+      };
+      const record = recordings?.enabled ? await recordings.locked(req.params.roomId, decide) : await decide();
       if (!record)
         throw new HttpError(
           409,
@@ -439,6 +476,21 @@ export function meetingRoutesCopy(
       : req.session.guestMeetingAdmissions?.[req.params.roomId]
         ? await JoinRequestCopy.findOne({ _id: req.session.guestMeetingAdmissions[req.params.roomId], meetingId: req.params.roomId, userId: null, participantType: "guest", status: "accepted" }) : null;
     res.json({ request: record ? safeRequest(record) : null });
+  });
+  router.post("/:roomId/join-requests/:requestId/notice", async (req, res) => {
+    validateRoomId(req.params.roomId);
+    noticeInput.parse(req.body ?? {});
+    const record = await JoinRequestCopy.findOne({ _id: req.params.requestId, meetingId: req.params.roomId }).select("+secretHash");
+    if (!record) throw new HttpError(404, "Join request not found.");
+    const authenticatedOwner = record.userId && req.session.userId === record.userId && !!(await User.exists({ _id: req.session.userId }));
+    const rawSecret = req.get("x-join-secret");
+    const guestSecret = !record.userId && rawSecret && record.secretHash && matchesSecret(record.secretHash, rawSecret);
+    const guestSessionOwner = !req.session.userId && !record.userId && req.session.guestMeetingAdmissions?.[req.params.roomId] === String(record._id);
+    if (!authenticatedOwner && !guestSecret && !guestSessionOwner) throw new HttpError(403, "This join request does not belong to you.");
+    if (record.status !== "accepted" && record.status !== "pending") throw new HttpError(409, "This join request is no longer active.");
+    record.recordingNoticeAcknowledgedAt ??= new Date();
+    await record.save();
+    res.json({ ok: true });
   });
   router.get("/:roomId/join-requests/:requestId", async (req, res) => {
     validateRoomId(req.params.roomId);
@@ -474,6 +526,7 @@ export function meetingRoutesCopy(
         owner,
         meeting.hostUserId.toString(),
       );
+      await recordings?.beforeJoin(req.params.roomId, record.participantIdentity);
       credentials = await join(
         currentMeeting,
         credentialsUser(record.participantIdentity, record.displayName),
@@ -547,7 +600,7 @@ export function meetingRoutesCopy(
       const rooms = provisioner ?? (config.livekit ? new RoomServiceClient(config.livekit.url.replace(/^ws/, "http"), config.livekit.apiKey, config.livekit.apiSecret, { requestTimeout: 8, failover: false }) : undefined);
       if (rooms?.removeParticipant) {
         const present = await rooms.listParticipants(req.params.roomId);
-        if (present.some(p => p.identity === record.participantIdentity)) await rooms.removeParticipant(req.params.roomId, record.participantIdentity);
+        if (present.some(p => p.identity === record.participantIdentity)) await rooms.removeParticipant(req.params.roomId, record.participantIdentity, { revokeTokenTs: BigInt(Math.floor(Date.now() / 1000)) });
       }
       publishJoinRequestCopy(req.params.roomId, { type: "updated", request: safeRequest(record) });
       revoked = safeRequest(record);
@@ -567,6 +620,7 @@ export function meetingRoutesCopy(
     }),
     async (req, res) => {
       validateRoomId(req.params.roomId);
+      const noticeAcknowledged = noticeInput.parse(req.body ?? {}).recordingNoticeAcknowledged === true;
       const meeting = await requireActive(req.params.roomId, req.authUser!.id);
       if (
         meeting.hostUserId.toString() !== req.authUser!.id &&
@@ -586,7 +640,13 @@ export function meetingRoutesCopy(
         throw new HttpError(410, "This meeting has ended.", "MEETING_ENDED");
       let credentials;
       try {
+        if (meeting.hostUserId.toString() === req.authUser!.id && noticeAcknowledged) {
+          await Meeting.updateOne({ roomId: req.params.roomId, hostUserId: req.authUser!.id }, { $set: { recordingNoticeAcknowledgedAt: new Date() } });
+        } else if (noticeAcknowledged) {
+          await JoinRequestCopy.updateMany({ meetingId: req.params.roomId, userId: req.authUser!.id, status: "accepted", recordingNoticeAcknowledgedAt: null }, { $set: { recordingNoticeAcknowledgedAt: new Date() } });
+        }
         await assertTokenAllowed(req.params.roomId, owner, req.authUser!.id);
+        await recordings?.beforeJoin(req.params.roomId, req.authUser!.id);
         credentials = await join(meeting, req.authUser!);
         await assertTokenAllowed(req.params.roomId, owner, req.authUser!.id);
         if (meeting.hostUserId.toString() !== req.authUser!.id && !(await JoinRequestCopy.exists({ meetingId: req.params.roomId, userId: req.authUser!.id, status: "accepted" }))) throw new HttpError(403, "Admission was revoked.");
@@ -596,5 +656,39 @@ export function meetingRoutesCopy(
       res.json(credentials);
     },
   );
+  router.post("/:roomId/moderation", requireAuth, rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: "draft-8", legacyHeaders: false }), async (req, res) => {
+    const { identity, action } = z.object({ identity: z.string().min(1).max(128), action: z.enum(["mute-microphone", "turn-off-camera", "unmute-microphone", "allow-camera", "remove"]) }).strict().parse(req.body);
+    const roomId = req.params.roomId;
+    validateRoomId(roomId);
+    const meeting = await requireActive(roomId, req.authUser!.id);
+    if (String(meeting.hostUserId) !== req.authUser!.id) throw new HttpError(403, "Only the meeting host can moderate participants.", "HOST_REQUIRED");
+    if (identity === req.authUser!.id || identity === String(meeting.hostUserId)) throw new HttpError(400, "The host cannot moderate their own participant.");
+    const admission = await JoinRequestCopy.findOne({ meetingId: roomId, participantIdentity: identity, status: "accepted" });
+    if (!admission) throw new HttpError(404, "Participant admission was not found.");
+    if (!config.livekit) throw new HttpError(503, "LiveKit moderation is unavailable.");
+    const rooms = provisioner ?? new RoomServiceClient(config.livekit.url.replace(/^ws/, "http"), config.livekit.apiKey, config.livekit.apiSecret, { requestTimeout: 8, failover: false });
+    try {
+      const participant = (await rooms.listParticipants(roomId)).find(item => item.identity === identity);
+      if (!participant) throw new HttpError(404, "Participant is no longer connected.");
+      if (action === "remove") {
+        await rooms.sendData?.(roomId, new TextEncoder().encode(JSON.stringify({ type: "host-moderation", action })), DataPacket_Kind.RELIABLE, { destinationIdentities: [identity], topic: "host-moderation" }).catch(() => {});
+        await JoinRequestCopy.updateMany({ meetingId: roomId, participantIdentity: identity, status: { $in: ["accepted", "pending"] } }, { $set: { status: "revoked", respondedAt: new Date() } });
+        if (!rooms.removeParticipant) throw new HttpError(503, "Participant removal is unavailable.");
+        await rooms.removeParticipant(roomId, identity, { revokeTokenTs: BigInt(Math.floor(Date.now() / 1000)) });
+      } else {
+        const microphoneAction = action === "mute-microphone" || action === "unmute-microphone";
+        const source = microphoneAction ? TrackSource.MICROPHONE : TrackSource.CAMERA;
+        const tracks = (participant.tracks ?? []).filter(track => track.source === source && !!track.sid);
+        if (!tracks.length) throw new HttpError(409, action === "mute-microphone" ? "Participant has no active microphone." : "Participant has no active camera.");
+        if (!rooms.mutePublishedTrack) throw new HttpError(503, "Participant track moderation is unavailable.");
+        for (const track of tracks) await rooms.mutePublishedTrack(roomId, identity, track.sid, action === "mute-microphone" || action === "turn-off-camera");
+      }
+      if (action !== "remove") await rooms.sendData?.(roomId, new TextEncoder().encode(JSON.stringify({ type: "host-moderation", action })), DataPacket_Kind.RELIABLE, { destinationIdentities: [identity], topic: "host-moderation" });
+      res.json({ ok: true });
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(503, "Live meeting moderation could not be completed. Please retry.");
+    }
+  });
   return router;
 }
