@@ -31,6 +31,8 @@ const meetingSchema = new Schema(
     conversationSequence: { type: Number, default: 0, min: 0 },
     endedAt: { type: Date, default: null },
     endedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+    // Notice acknowledgement is distinct from consent to any specific recording.
+    recordingNoticeAcknowledgedAt: { type: Date, default: null },
     operationLease: {
       type: new Schema(
         {
