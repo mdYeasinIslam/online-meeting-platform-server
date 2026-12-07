@@ -84,6 +84,39 @@ const safeRequest = (request: {
   createdAt: request.createdAt,
 });
 
+function logModerationFailure(fields: {
+  operation: string;
+  action: string;
+  roomId: string;
+  identity: string;
+  trackSid?: string;
+  source?: string;
+  error: unknown;
+}) {
+  const error = fields.error as {
+    name?: unknown;
+    message?: unknown;
+    code?: unknown;
+    status?: unknown;
+    cause?: unknown;
+    stack?: unknown;
+  };
+  console.error("[meeting moderation] provider operation failed", {
+    operation: fields.operation,
+    action: fields.action,
+    roomId: fields.roomId,
+    identity: fields.identity,
+    ...(fields.trackSid ? { trackSid: fields.trackSid } : {}),
+    ...(fields.source ? { source: fields.source } : {}),
+    errorName: typeof error?.name === "string" ? error.name : undefined,
+    errorMessage: typeof error?.message === "string" ? error.message : String(fields.error),
+    errorCode: error?.code,
+    errorStatus: error?.status,
+    errorCause: error?.cause instanceof Error ? error.cause.message : error?.cause,
+    stack: typeof error?.stack === "string" ? error.stack : undefined,
+  });
+}
+
 export function meetingRoutesCopy(
   config: AppConfig,
   provisioner?: RoomProvisioner,
@@ -657,7 +690,7 @@ export function meetingRoutesCopy(
     },
   );
   router.post("/:roomId/moderation", requireAuth, rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: "draft-8", legacyHeaders: false }), async (req, res) => {
-    const { identity, action } = z.object({ identity: z.string().min(1).max(128), action: z.enum(["mute-microphone", "turn-off-camera", "unmute-microphone", "allow-camera", "remove"]) }).strict().parse(req.body);
+    const { identity, action } = z.object({ identity: z.string().min(1).max(128), action: z.enum(["mute-microphone", "turn-off-camera", "unmute-microphone", "turn-on-camera", "allow-camera", "remove"]) }).strict().parse(req.body);
     const roomId = req.params.roomId;
     validateRoomId(roomId);
     const meeting = await requireActive(roomId, req.authUser!.id);
@@ -667,26 +700,58 @@ export function meetingRoutesCopy(
     if (!admission) throw new HttpError(404, "Participant admission was not found.");
     if (!config.livekit) throw new HttpError(503, "LiveKit moderation is unavailable.");
     const rooms = provisioner ?? new RoomServiceClient(config.livekit.url.replace(/^ws/, "http"), config.livekit.apiKey, config.livekit.apiSecret, { requestTimeout: 8, failover: false });
+    let participant;
     try {
-      const participant = (await rooms.listParticipants(roomId)).find(item => item.identity === identity);
-      if (!participant) throw new HttpError(404, "Participant is no longer connected.");
+      participant = (await rooms.listParticipants(roomId)).find(item => item.identity === identity);
+    } catch (error) {
+      logModerationFailure({ operation: "listParticipants", action, roomId, identity, error });
+      throw new HttpError(503, "Live meeting moderation could not be completed. Please retry.");
+    }
+    if (!participant) throw new HttpError(404, "Participant is no longer connected.");
+    try {
       if (action === "remove") {
-        await rooms.sendData?.(roomId, new TextEncoder().encode(JSON.stringify({ type: "host-moderation", action })), DataPacket_Kind.RELIABLE, { destinationIdentities: [identity], topic: "host-moderation" }).catch(() => {});
+        try {
+          await rooms.sendData?.(roomId, new TextEncoder().encode(JSON.stringify({ type: "host-moderation", action })), DataPacket_Kind.RELIABLE, { destinationIdentities: [identity], topic: "host-moderation" });
+        } catch (error) {
+          logModerationFailure({ operation: "sendData", action, roomId, identity, error });
+        }
         await JoinRequestCopy.updateMany({ meetingId: roomId, participantIdentity: identity, status: { $in: ["accepted", "pending"] } }, { $set: { status: "revoked", respondedAt: new Date() } });
         if (!rooms.removeParticipant) throw new HttpError(503, "Participant removal is unavailable.");
-        await rooms.removeParticipant(roomId, identity, { revokeTokenTs: BigInt(Math.floor(Date.now() / 1000)) });
+        try {
+          await rooms.removeParticipant(roomId, identity, { revokeTokenTs: BigInt(Math.floor(Date.now() / 1000)) });
+        } catch (error) {
+          logModerationFailure({ operation: "removeParticipant", action, roomId, identity, error });
+          throw error;
+        }
       } else {
         const microphoneAction = action === "mute-microphone" || action === "unmute-microphone";
+        const cameraOnAction = action === "turn-on-camera" || action === "allow-camera";
         const source = microphoneAction ? TrackSource.MICROPHONE : TrackSource.CAMERA;
         const tracks = (participant.tracks ?? []).filter(track => track.source === source && !!track.sid);
-        if (!tracks.length) throw new HttpError(409, action === "mute-microphone" ? "Participant has no active microphone." : "Participant has no active camera.");
+        if (!tracks.length && !cameraOnAction && action !== "unmute-microphone") throw new HttpError(409, microphoneAction ? "Participant has no active microphone." : "Participant has no active camera.");
         if (!rooms.mutePublishedTrack) throw new HttpError(503, "Participant track moderation is unavailable.");
-        for (const track of tracks) await rooms.mutePublishedTrack(roomId, identity, track.sid, action === "mute-microphone" || action === "turn-off-camera");
+        if (!tracks.length) throw new HttpError(409, microphoneAction ? "Participant has no published microphone track." : "Participant has no published camera track.");
+        const muted = action === "mute-microphone" || action === "turn-off-camera";
+        for (const track of tracks) {
+          try {
+            await rooms.mutePublishedTrack(roomId, identity, track.sid, muted);
+          } catch (error) {
+            logModerationFailure({ operation: "mutePublishedTrack", action, roomId, identity, trackSid: track.sid, source: String(track.source), error });
+            throw error;
+          }
+        }
       }
-      if (action !== "remove") await rooms.sendData?.(roomId, new TextEncoder().encode(JSON.stringify({ type: "host-moderation", action })), DataPacket_Kind.RELIABLE, { destinationIdentities: [identity], topic: "host-moderation" });
+      if (action !== "remove") {
+        try {
+          await rooms.sendData?.(roomId, new TextEncoder().encode(JSON.stringify({ type: "host-moderation", action })), DataPacket_Kind.RELIABLE, { destinationIdentities: [identity], topic: "host-moderation" });
+        } catch (error) {
+          logModerationFailure({ operation: "sendData", action, roomId, identity, error });
+        }
+      }
       res.json({ ok: true });
     } catch (error) {
       if (error instanceof HttpError) throw error;
+      logModerationFailure({ operation: action === "remove" ? "removeParticipant" : "moderation", action, roomId, identity, error });
       throw new HttpError(503, "Live meeting moderation could not be completed. Please retry.");
     }
   });

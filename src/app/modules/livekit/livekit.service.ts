@@ -19,10 +19,28 @@ export interface RoomProvisioner {
     maxParticipants: number;
     emptyTimeout: number;
   }): Promise<{ maxParticipants: number }>;
-  listParticipants(room: string): Promise<{ identity: string; tracks?: { sid: string; source: TrackSource }[] }[]>;
-  removeParticipant?(room: string, identity: string, options?: { revokeTokenTs?: bigint }): Promise<unknown>;
-  mutePublishedTrack?(room: string, identity: string, trackSid: string, muted: boolean): Promise<unknown>;
-  sendData?(room: string, data: Uint8Array, kind: DataPacket_Kind, options: { destinationIdentities: string[]; topic: string }): Promise<unknown>;
+  listParticipants(
+    room: string,
+  ): Promise<
+    { identity: string; tracks?: { sid: string; source: TrackSource }[] }[]
+  >;
+  removeParticipant?(
+    room: string,
+    identity: string,
+    options?: { revokeTokenTs?: bigint },
+  ): Promise<unknown>;
+  mutePublishedTrack?(
+    room: string,
+    identity: string,
+    trackSid: string,
+    muted: boolean,
+  ): Promise<unknown>;
+  sendData?(
+    room: string,
+    data: Uint8Array,
+    kind: DataPacket_Kind,
+    options: { destinationIdentities: string[]; topic: string },
+  ): Promise<unknown>;
 }
 export function liveKitService(
   config: AppConfig,
