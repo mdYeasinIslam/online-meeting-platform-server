@@ -23,6 +23,7 @@ import { ConversationEventCopy } from "../app/modules/meeting/updated/conversati
 import { dashboardRoutes } from "../app/modules/dashboard/dashboard.routes.js";
 import { RecordingCopy } from "../app/modules/meeting/updated/recording.modelCopy.js";
 import { AdminMeetingTerminationError, type AdminMeetingTerminationOutcomes } from "../app/modules/admin/admin-meeting-termination.js";
+import { assignRequestId } from "../app/shared/route-diagnostics.js";
 
 export function createAppCopy(
   config: AppConfig,
@@ -45,6 +46,7 @@ export function createAppCopy(
   app.locals.recordings = recordings;
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
+  app.use(assignRequestId);
   app.use(helmet());
   app.use(
     cors({
@@ -151,9 +153,7 @@ export function createAppCopy(
   );
   app.use("/api/recordings", recordingLibraryRoutesCopy(recordings));
   app.use("/api/dashboard", dashboardRoutes());
-  app.use((_req, _res, next) =>
-    next(new HttpError(404, "Endpoint not found.")),
-  );
+  app.use((_req, _res, next) => next(new HttpError(404, "Endpoint not found.")));
   app.use(errorHandler);
   return app;
 }

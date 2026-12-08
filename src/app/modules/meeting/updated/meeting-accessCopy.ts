@@ -11,6 +11,20 @@ export function matchesGuestSecretCopy(stored: string | null | undefined, raw: s
 }
 /** Display names/participant IDs supplied by a browser never establish admission. */
 export async function meetingPrincipalCopy(req: Request, roomId: string, hostUserId: string) {
+  // A login may preserve a server-validated guest admission. Keep that identity
+  // explicit for this meeting instead of silently switching it to the user ID.
+  const guestRequestId = req.session.guestMeetingAdmissions?.[roomId];
+  if (guestRequestId) {
+    const guestAdmission = await JoinRequestCopy.findOne({
+      _id: guestRequestId,
+      meetingId: roomId,
+      userId: null,
+      participantType: "guest",
+      status: "accepted",
+    });
+    if (guestAdmission)
+      return { id: guestAdmission.participantIdentity, name: guestAdmission.displayName };
+  }
   if (req.session.userId) {
     const user = await User.findById(req.session.userId);
     if (!user) throw new HttpError(401, "Your session is no longer valid. Please sign in.");
