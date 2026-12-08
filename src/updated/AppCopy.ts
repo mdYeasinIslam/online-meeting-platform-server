@@ -15,6 +15,14 @@ import { recordingProviderCopy } from "../app/modules/meeting/updated/recording-
 import { RecordingServiceCopy } from "../app/modules/meeting/updated/recording-serviceCopy.js";
 import { recordingLibraryRoutesCopy } from "../app/modules/meeting/updated/recording.routesCopy.js";
 import { recordingWebhookCopy } from "../app/modules/meeting/updated/recording-webhookCopy.js";
+import { adminRoutes } from "../app/modules/admin/admin.routes.js";
+import { endMeetingService } from "../app/modules/meeting/end-meeting.js";
+import { roomTermination } from "../app/modules/livekit/room-termination.js";
+import { JoinRequestCopy } from "../app/modules/meeting/updated/join-request.modelCopy.js";
+import { ConversationEventCopy } from "../app/modules/meeting/updated/conversation.modelCopy.js";
+import { dashboardRoutes } from "../app/modules/dashboard/dashboard.routes.js";
+import { RecordingCopy } from "../app/modules/meeting/updated/recording.modelCopy.js";
+import { AdminMeetingTerminationError, type AdminMeetingTerminationOutcomes } from "../app/modules/admin/admin-meeting-termination.js";
 
 export function createAppCopy(
   config: AppConfig,
@@ -22,6 +30,7 @@ export function createAppCopy(
   provisioner?: RoomProvisioner,
   terminator?: RoomTerminator,
   recordingService?: RecordingServiceCopy,
+  adminStore?: Store,
 ) {
   const recordingConfig = readRecordingConfigCopy();
   const recordings =
@@ -59,6 +68,64 @@ export function createAppCopy(
     res.set("Cache-Control", "no-store");
     next();
   });
+  const terminateRoom = roomTermination(config, terminator);
+  const stopAdminRecording = async (roomId: string): Promise<Pick<AdminMeetingTerminationOutcomes, "recordingStop" | "recordingStatus" | "recordingErrorCode">> => {
+    const active = await RecordingCopy.findOne({ roomId, open: true }).select("_id status").lean();
+    if (!active) return { recordingStop: "not_required" };
+    if (!recordings.enabled) return { recordingStop: "failed", recordingStatus: active.status, recordingErrorCode: "RECORDING_SERVICE_UNAVAILABLE" };
+    try {
+      await recordings.locked(roomId, () => recordings.stopRoom(roomId, "meeting-ended"));
+      const current = await RecordingCopy.findById(active._id).select("status").lean();
+      if (!current || current.status === "starting" || current.status === "recording")
+        return { recordingStop: "failed", recordingStatus: current?.status ?? "missing", recordingErrorCode: "RECORDING_STOP_UNCONFIRMED" };
+      return { recordingStop: "succeeded", recordingStatus: current.status };
+    } catch (error) {
+      return { recordingStop: "failed", recordingStatus: active.status, recordingErrorCode: error instanceof HttpError && error.code ? error.code : "RECORDING_STOP_FAILED" };
+    }
+  };
+  const terminateAdminMeeting = async (roomId: string, actorId: string) => {
+    let callbackOutcomes: AdminMeetingTerminationOutcomes | undefined;
+    const adminEnd = endMeetingService(async id => {
+      const recording = await stopAdminRecording(id);
+      try {
+        await terminateRoom(id);
+        callbackOutcomes = { ...recording, roomTermination: "succeeded" };
+      } catch (error) {
+        callbackOutcomes = { ...recording, roomTermination: "failed", roomErrorCode: error instanceof HttpError && error.code ? error.code : "ROOM_TERMINATION_FAILED" };
+        throw new AdminMeetingTerminationError(callbackOutcomes, callbackOutcomes.roomErrorCode);
+      }
+    });
+    try {
+      const result = await adminEnd(roomId, actorId, true);
+      // endMeetingService returns immediately for an already-ended meeting. Retry
+      // recording reconciliation anyway, but do not repeat or claim DeleteRoom.
+      if (!callbackOutcomes) {
+        if (result.meeting.status !== "ended") throw new HttpError(503, "Meeting termination is already in progress. Retry shortly.", "MEETING_END_RETRY");
+        callbackOutcomes = { ...(await stopAdminRecording(roomId)), roomTermination: "already_ended" };
+      }
+      await JoinRequestCopy.updateMany({ meetingId: roomId, status: "pending" }, { $set: { status: "expired", respondedAt: new Date() } });
+      await JoinRequestCopy.updateMany({ meetingId: roomId, status: "accepted" }, { $set: { status: "revoked", respondedAt: new Date() } });
+      await ConversationEventCopy.updateMany({ meetingId: roomId }, { $set: { expiresAt: new Date() } });
+      return { ...result, termination: callbackOutcomes };
+    } catch (error) {
+      if (error instanceof AdminMeetingTerminationError) throw error;
+      if (callbackOutcomes) throw new AdminMeetingTerminationError(callbackOutcomes, error instanceof HttpError && error.code ? error.code : "MEETING_CLEANUP_FAILED");
+      throw error;
+    }
+  };
+  // Admin requests get a distinct cookie, CSRF token, store and principal. Mount
+  // this before the normal session middleware so the two sessions never overlap.
+  app.use("/api/admin", session({
+    name: "lets-talk.admin.sid",
+    secret: config.adminSessionSecret,
+    store: adminStore ?? store,
+    resave: false,
+    saveUninitialized: false,
+    cookie: { httpOnly: true, secure: config.production, sameSite: config.cookieSameSite, maxAge: 8 * 60 * 60 * 1000, path: "/api/admin" },
+  }));
+  app.use("/api/admin", csrfProtection(config.frontendOrigin));
+  const adminGoogle = config.google ? configureGoogle({ ...config, google: { ...config.google, callbackURL: `${config.apiOrigin}/api/admin/auth/google/callback` } }, { allowCreate: false }) : undefined;
+  app.use("/api/admin", adminRoutes(config, recordings, terminateAdminMeeting, adminGoogle));
   app.use(
     session({
       name: "lets-talk.sid",
@@ -83,6 +150,7 @@ export function createAppCopy(
     meetingRoutesCopy(config, provisioner, terminator, recordings),
   );
   app.use("/api/recordings", recordingLibraryRoutesCopy(recordings));
+  app.use("/api/dashboard", dashboardRoutes());
   app.use((_req, _res, next) =>
     next(new HttpError(404, "Endpoint not found.")),
   );

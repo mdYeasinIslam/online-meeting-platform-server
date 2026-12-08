@@ -10,11 +10,16 @@ import { User } from "../app/modules/user/user.model.js";
 import { Meeting } from "../app/modules/meeting/meeting.model.js";
 import { JoinRequestCopy } from "../app/modules/meeting/updated/join-request.modelCopy.js";
 import { RecordingCopy, RecordingBudgetCopy } from "../app/modules/meeting/updated/recording.modelCopy.js";
+import { AdminAuditEvent } from "../app/modules/admin/admin-audit.model.js";
+import { AdminOperationLock } from "../app/modules/admin/admin-operation-lock.model.js";
+import { bootstrapAdmin } from "../app/modules/admin/admin-bootstrap.service.js";
+import { MeetingAttendance, MeetingAttendanceEvent, MeetingAttendanceLock } from "../app/modules/meeting/attendance.model.js";
 
 async function main() {
   const config = readConfig();
   await connectDB(config.mongoUri);
-  await Promise.all([User.init(), Meeting.init(), JoinRequestCopy.init(), ConversationEventCopy.init(), RecordingCopy.init(), RecordingBudgetCopy.init()]);
+  await Promise.all([User.init(), Meeting.init(), JoinRequestCopy.init(), ConversationEventCopy.init(), RecordingCopy.init(), RecordingBudgetCopy.init(), AdminAuditEvent.init(), AdminOperationLock.init(), MeetingAttendance.init(), MeetingAttendanceEvent.init(), MeetingAttendanceLock.init()]);
+  await bootstrapAdmin(config);
   const store = MongoStore.create({
     mongoUrl: config.mongoUri,
     collectionName: "sessions",
@@ -23,7 +28,10 @@ async function main() {
   });
   store.on("error", () => console.error("Session database unavailable."));
   await store.collectionP;
-  const app = createAppCopy(config, store);
+  const adminStore = MongoStore.create({ mongoUrl: config.mongoUri, collectionName: "admin_sessions", ttl: 8 * 60 * 60, mongoOptions: { serverSelectionTimeoutMS: 5000, maxPoolSize: 5 } });
+  adminStore.on("error", () => console.error("Admin session database unavailable."));
+  await adminStore.collectionP;
+  const app = createAppCopy(config, store, undefined, undefined, undefined, adminStore);
   const server = http.createServer(app);
   app.locals.recordings.startSupervisor();
   server.listen(config.port, () =>
@@ -41,7 +49,7 @@ async function main() {
     const timeout = setTimeout(() => process.exit(1), 10_000);
     timeout.unref();
     server.close(() => {
-      void recordingShutdown.then(() => Promise.all([store.close(), mongoose.disconnect()])).then(() =>
+      void recordingShutdown.then(() => Promise.all([store.close(), adminStore.close(), mongoose.disconnect()])).then(() =>
         process.exit(0),
       );
     });

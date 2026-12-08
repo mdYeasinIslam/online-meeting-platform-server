@@ -5,7 +5,7 @@ import { HttpError } from "../../shared/errors.js";
 export const requireAuth: RequestHandler = async (request, _response, next) => {
   if (!request.session.userId) throw new HttpError(401, "Sign in to continue.");
   const user = await User.findById(request.session.userId);
-  if (!user) throw new HttpError(401, "Your session is no longer valid. Please sign in.");
+  if (!user || user.status !== "active") throw new HttpError(401, "Your session is no longer valid. Please sign in.");
   request.authUser = publicUser(user); next();
 };
 export async function establishSession(request: Request, userId: string): Promise<void> {
