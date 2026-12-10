@@ -219,7 +219,7 @@ test("invalid admission decisions return a correlated 404", async () => {
   assert.deepEqual(diagnostic[1], {
     requestId: response.headers["x-request-id"],
     method: "POST",
-    path: `/api/meetings/${meeting.roomId}/join-requests/${created.body.request.id}/approve`,
+    path: "/:roomId/join-requests/:requestId/:decision",
     status: 404,
     source: "route:/:roomId/join-requests/:requestId/:decision",
   });

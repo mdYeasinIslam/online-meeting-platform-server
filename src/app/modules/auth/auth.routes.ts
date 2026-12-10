@@ -76,6 +76,24 @@ export function authRoutes(
     await establishSession(request, user.id);
     response.json({ user: publicUser(user) });
   });
+  router.post("/change-password", limiter, requireAuth, async (request, response) => {
+    const input = z.object({
+      currentPassword: z.string().min(1).max(128),
+      newPassword: z.string().min(8).max(128),
+    }).strict().parse(request.body);
+    const user = await User.findById(request.session.userId).select("+passwordHash");
+    if (!user) throw new HttpError(401, "Your session is no longer valid. Please sign in.");
+    if (!user.passwordHash)
+      throw new HttpError(409, "This account does not have a local password configured. Use Google sign-in.", "PASSWORD_NOT_CONFIGURED");
+    if (!(await verifyPassword(input.currentPassword, user.passwordHash)))
+      throw new HttpError(400, "The current password is incorrect.", "CURRENT_PASSWORD_INVALID");
+    if (await verifyPassword(input.newPassword, user.passwordHash))
+      throw new HttpError(400, "Choose a new password different from your current password.", "PASSWORD_UNCHANGED");
+    user.passwordHash = await hashPassword(input.newPassword);
+    await user.save();
+    await establishSession(request, user.id);
+    response.json({ user: publicUser(user) });
+  });
   router.post("/logout", async (request, response) => {
     await new Promise<void>((resolve, reject) =>
       request.session.destroy((error) => (error ? reject(error) : resolve())),
