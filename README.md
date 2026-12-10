@@ -17,6 +17,10 @@ Before starting, add the required settings to your existing `.env`. Do not repla
 | --- | --- |
 | `MONGODB_URI` | Required; connection URI including the application database |
 | `SESSION_SECRET` | Required; random secret of at least 32 characters |
+| `ADMIN_SESSION_SECRET` | Required in production; separate random secret, at least 32 characters |
+| `ADMIN_EMAILS` | Comma-separated server-side admin allowlist |
+| `ADMIN_BOOTSTRAP_EMAIL` | Optional initial account; must be in `ADMIN_EMAILS` |
+| `ADMIN_BOOTSTRAP_PASSWORD` | Required together with bootstrap email; 12–128 characters |
 | `PORT` | Defaults to `5000` |
 | `NODE_ENV` | `development` locally; `production` on HTTPS deployments |
 | `FRONTEND_URL` | Exact client origin; defaults to `http://localhost:3000`; required in production |
@@ -89,7 +93,7 @@ Current join tokens expire after 60 seconds and allow joining only the requested
 
 The active copied API exposes public invite metadata and host-approved authenticated/guest admission. Only approved participants (and the host) can obtain credentials or access conversation history. First-time participants use the existing waiting room. Validation failures use 400, missing authentication 401, origin/CSRF rejection 403, unknown meetings 404, duplicates 409, ended meetings 410, rate limits 429, and service/database failures 503. Error responses do not expose database/secret details.
 
-Meeting has roomId (unique UUID), hostUserId, title, createdAt/updatedAt, endedAt, status and maxParticipants=7. Meeting ending is represented and checked but no end-meeting action is implemented yet.
+Meeting has roomId (unique UUID), hostUserId, title, createdAt/updatedAt, endedAt, status and maxParticipants. Host meeting termination uses the persisted lifecycle lease.
 
 ## Build and test
 
@@ -110,6 +114,10 @@ Tests use a disposable MongoDB and real Express sessions/model operations. LiveK
 The existing repository already tracks `.env` and some `node_modules` files. Their tracking was not altered and no secrets were committed. New `.gitignore` rules prevent new ignored paths but do not untrack existing files. Package installation updates tracked dependency artifacts; these are generated, not application source edits. Review existing tracked secrets/vendor files before publishing; no Git history or staging state was rewritten here.
 
 See [server delivery details](docs/DAY-1-DELIVERY.md) and the [client delivery report](../online-meeting-platform/docs/DAY-1-DELIVERY.md).
+
+Admin and User dashboard isolation, bootstrap behavior, endpoint contracts,
+attendance processing, audit fields, migration and rollback are documented in
+[ADMIN-DASHBOARDS.md](docs/ADMIN-DASHBOARDS.md).
 
 Reference: [Express sessions](https://expressjs.com/en/resources/middleware/session/), [Passport OAuth state](https://www.passportjs.org/tutorials/google/state/), [LiveKit server SDK](https://docs.livekit.io/reference/server-sdk-js/).
 

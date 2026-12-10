@@ -86,3 +86,164 @@ test("guest names are validated and host credentials remain immediately availabl
   const token = await post(host, `/api/meetings/${meeting.roomId}/token`);
   assert.equal(token.status, 200); assert.equal(token.body.roomId, meeting.roomId);
 });
+
+test("accepted guest admission survives voluntary leave and login without changing identity or creating a second admission", async () => {
+  const guest = request.agent(app);
+  const meeting = await Meeting.create({ roomId: randomUUID(), hostUserId: hostId, title: "Guest rejoin" });
+  const requestKey = "c".repeat(64);
+  const created = await post(guest, `/api/meetings/${meeting.roomId}/join-requests`, {
+    displayName: "Returning guest",
+    requestKey,
+    recordingNoticeAcknowledged: true,
+  });
+  assert.equal(created.status, 201);
+  const requestId = created.body.request.id as string;
+  const originalCookie = (created.headers["set-cookie"] as string[])
+    .map(value => value.split(";", 1)[0])
+    .join("; ");
+  assert.equal((await post(host, `/api/meetings/${meeting.roomId}/join-requests/${requestId}/accept`)).status, 200);
+
+  const firstJoin = await guest.get(`/api/meetings/${meeting.roomId}/join-requests/${requestId}`)
+    .set("X-Join-Secret", created.body.secret).expect(200);
+  const firstIdentity = JSON.parse(Buffer.from(firstJoin.body.credentials.token.split(".")[1], "base64url").toString()).sub;
+  assert.match(firstIdentity, /^guest_/);
+
+  // A new tab has no sessionStorage, but the same browser session cookie can recover the admission.
+  const reopenedTab = await request(app)
+    .get(`/api/meetings/${meeting.roomId}/join-requests/current`)
+    .set("Cookie", originalCookie)
+    .expect(200);
+  assert.equal(reopenedTab.body.request.id, requestId);
+  assert.equal(reopenedTab.body.request.status, "accepted");
+  const rejoined = await request(app)
+    .get(`/api/meetings/${meeting.roomId}/join-requests/${requestId}`)
+    .set("Cookie", originalCookie)
+    .expect(200);
+  assert.equal(JSON.parse(Buffer.from(rejoined.body.credentials.token.split(".")[1], "base64url").toString()).sub, firstIdentity);
+
+  // Login regenerates the session, but only the database-validated guest mapping is carried forward.
+  assert.equal((await post(guest, "/api/auth/register", {
+    email: "guest-rejoin@example.com",
+    displayName: "Returning guest account",
+    password: "temporary password 123",
+  })).status, 201);
+  const restoredAfterLogin = await guest.get(`/api/meetings/${meeting.roomId}/join-requests/current`).expect(200);
+  assert.equal(restoredAfterLogin.body.request.id, requestId);
+  assert.equal(restoredAfterLogin.body.request.participantType, "guest");
+  const reused = await post(guest, `/api/meetings/${meeting.roomId}/join-requests`, {
+    recordingNoticeAcknowledged: true,
+  });
+  assert.equal(reused.status, 200);
+  assert.equal(reused.body.reused, true);
+  assert.equal(reused.body.request.id, requestId);
+  assert.equal(reused.body.request.participantType, "guest");
+  const authenticatedRejoin = await guest.get(`/api/meetings/${meeting.roomId}/join-requests/${requestId}`).expect(200);
+  assert.equal(JSON.parse(Buffer.from(authenticatedRejoin.body.credentials.token.split(".")[1], "base64url").toString()).sub, firstIdentity);
+  assert.equal(await JoinRequestCopy.countDocuments({ meetingId: meeting.roomId }), 1);
+
+  // A different browser cannot claim the request using its ID alone.
+  await request(app).get(`/api/meetings/${meeting.roomId}/join-requests/${requestId}`).expect(403);
+});
+
+test("rejected guest admission cannot be restored or reused through its old secret", async () => {
+  const guest = request.agent(app);
+  const meeting = await Meeting.create({ roomId: randomUUID(), hostUserId: hostId, title: "Rejected guest" });
+  const created = await post(guest, `/api/meetings/${meeting.roomId}/join-requests`, {
+    displayName: "Rejected guest",
+    requestKey: "d".repeat(64),
+    recordingNoticeAcknowledged: true,
+  });
+  assert.equal(created.status, 201);
+  const requestId = created.body.request.id as string;
+  assert.equal((await post(host, `/api/meetings/${meeting.roomId}/join-requests/${requestId}/reject`)).status, 200);
+  const rejected = await guest.get(`/api/meetings/${meeting.roomId}/join-requests/${requestId}`)
+    .set("X-Join-Secret", created.body.secret).expect(200);
+  assert.equal(rejected.body.request.status, "rejected");
+  assert.equal(rejected.body.credentials, undefined);
+  await post(guest, "/api/auth/register", {
+    email: "rejected-rejoin@example.com",
+    displayName: "Rejected guest account",
+    password: "temporary password 123",
+  });
+  const afterAuthentication = await guest.get(`/api/meetings/${meeting.roomId}/join-requests/current`).expect(200);
+  assert.equal(afterAuthentication.body.request, null);
+  const stillRejected = await guest.get(`/api/meetings/${meeting.roomId}/join-requests/${requestId}`)
+    .set("X-Join-Secret", created.body.secret).expect(200);
+  assert.equal(stillRejected.body.request.status, "rejected");
+  assert.equal(stillRejected.body.credentials, undefined);
+});
+
+test("pending guest admission restores after login and becomes joinable after host approval", async () => {
+  const guest = request.agent(app);
+  const meeting = await Meeting.create({ roomId: randomUUID(), hostUserId: hostId, title: "Pending guest restore" });
+  const created = await post(guest, `/api/meetings/${meeting.roomId}/join-requests`, {
+    displayName: "Pending guest",
+    requestKey: "f".repeat(64),
+  });
+  assert.equal(created.status, 201);
+  const requestId = created.body.request.id as string;
+  await post(guest, "/api/auth/register", {
+    email: "pending-rejoin@example.com",
+    displayName: "Pending guest account",
+    password: "temporary password 123",
+  });
+  const restored = await guest.get(`/api/meetings/${meeting.roomId}/join-requests/current`).expect(200);
+  assert.equal(restored.body.request.id, requestId);
+  assert.equal(restored.body.request.status, "pending");
+  assert.equal(await JoinRequestCopy.countDocuments({ meetingId: meeting.roomId }), 1);
+  await post(host, `/api/meetings/${meeting.roomId}/join-requests/${requestId}/accept`);
+  const admitted = await guest.get(`/api/meetings/${meeting.roomId}/join-requests/${requestId}`).expect(200);
+  assert.equal(admitted.body.request.status, "accepted");
+  assert.match(admitted.body.credentials.token, /^.+\..+\..+$/);
+});
+
+test("invalid admission decisions return a correlated 404", async () => {
+  const priorFlag = process.env.ROUTE_404_DIAGNOSTICS;
+  const originalInfo = console.info;
+  const diagnostics: unknown[][] = [];
+  process.env.ROUTE_404_DIAGNOSTICS = "1";
+  console.info = (...args: unknown[]) => { diagnostics.push(args); };
+  try {
+  const meeting = await Meeting.create({ roomId: randomUUID(), hostUserId: hostId, title: "Invalid decision route" });
+  const created = await post(anonymous, `/api/meetings/${meeting.roomId}/join-requests`, {
+    displayName: "Waiting guest",
+    requestKey: "e".repeat(64),
+  });
+  assert.equal(created.status, 201);
+  const response = await post(host, `/api/meetings/${meeting.roomId}/join-requests/${created.body.request.id}/approve`);
+  assert.equal(response.status, 404);
+  assert.match(response.headers["x-request-id"], /^[0-9a-f-]{36}$/i);
+  assert.equal(response.body.error, "Endpoint not found.");
+  const diagnostic = diagnostics.find(([message]) => message === "[route 404 diagnostic]");
+  assert.ok(diagnostic);
+  assert.deepEqual(diagnostic[1], {
+    requestId: response.headers["x-request-id"],
+    method: "POST",
+    path: `/api/meetings/${meeting.roomId}/join-requests/${created.body.request.id}/approve`,
+    status: 404,
+    source: "route:/:roomId/join-requests/:requestId/:decision",
+  });
+  const pathSecret = "path-token-must-not-be-logged";
+  const querySecret = "query-token-must-not-be-logged";
+  const unmatched = await request(app).get(`/api/session/${pathSecret}?secret=${querySecret}`);
+  assert.equal(unmatched.status, 404);
+  const catchall = diagnostics.find(([message, fields]) =>
+    message === "[route 404 diagnostic]" &&
+    fields && typeof fields === "object" && "source" in fields && fields.source === "app-catchall",
+  );
+  assert.ok(catchall);
+  assert.deepEqual(catchall[1], {
+    requestId: unmatched.headers["x-request-id"],
+    method: "GET",
+    path: "<unmatched:3-segments>",
+    status: 404,
+    source: "app-catchall",
+  });
+  assert.equal(JSON.stringify(catchall[1]).includes(pathSecret), false);
+  assert.equal(JSON.stringify(catchall[1]).includes(querySecret), false);
+  } finally {
+    console.info = originalInfo;
+    if (priorFlag === undefined) delete process.env.ROUTE_404_DIAGNOSTICS;
+    else process.env.ROUTE_404_DIAGNOSTICS = priorFlag;
+  }
+});

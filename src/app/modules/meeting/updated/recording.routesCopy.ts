@@ -8,6 +8,8 @@ import { meetingPrincipalCopy } from "./meeting-accessCopy.js";
 import { RecordingCopy } from "./recording.modelCopy.js";
 import { publicRecordingCopy, type RecordingServiceCopy } from "./recording-serviceCopy.js";
 
+import { pageInput, pageMetadata, pageSize } from "../../../shared/dashboard-data.js";
+
 const objectId = z.string().regex(/^[a-f0-9]{24}$/i);
 export function meetingRecordingRoutesCopy(service: RecordingServiceCopy) {
   const router = Router({ mergeParams: true });
@@ -39,8 +41,13 @@ export function recordingLibraryRoutesCopy(service: RecordingServiceCopy) {
   const router = Router();
   router.use(requireAuth);
   router.get("/", async (req, res) => {
-    const rows = await RecordingCopy.find({ hostUserId: req.authUser!.id, deletedAt: null }).sort({ createdAt: -1 }).limit(20);
-    res.json({ recordings: rows.map(publicRecordingCopy) });
+    const page = pageInput(req.query.page);
+    const filter = { hostUserId: req.authUser!.id, deletedAt: null };
+    const [rows, total] = await Promise.all([
+      RecordingCopy.find(filter).sort({ createdAt: -1, _id: -1 }).skip((page - 1) * pageSize).limit(pageSize),
+      RecordingCopy.countDocuments(filter),
+    ]);
+    res.json({ recordings: rows.map(publicRecordingCopy), ...pageMetadata(page, total) });
   });
   router.post("/:id/access", rateLimit({ windowMs: 60_000, limit: 20, standardHeaders: "draft-8", legacyHeaders: false }), async (req, res) => {
     const { download } = z.object({ download: z.boolean().default(false) }).strict().parse(req.body);
@@ -58,12 +65,8 @@ export function recordingLibraryRoutesCopy(service: RecordingServiceCopy) {
     const row = await RecordingCopy.findOne({ _id: objectId.parse(req.params.id), hostUserId: req.authUser!.id });
     if (!row) throw new HttpError(404, "Recording not found.");
     if (row.deletedAt) return res.json({ ok: true });
-    if (row.open) throw new HttpError(409, "Wait for provider completion before deleting a recording.");
-    // Hide access before deleting. On storage failure leave a retryable tombstone;
-    // late webhooks cannot recreate it. Do not delete quota audit reservations.
-    row.deleting = true; await row.save();
-    await service.deleteObject(row.objectKey);
-    row.deletedAt = new Date(); await row.save();
+    // Hide access before deleting; on failure the tombstone remains retryable.
+    await service.deleteRecording(row);
     res.json({ ok: true });
   });
   return router;

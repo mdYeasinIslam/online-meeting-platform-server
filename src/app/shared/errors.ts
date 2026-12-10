@@ -1,5 +1,6 @@
 import type { ErrorRequestHandler } from "express";
 import { ZodError } from "zod";
+import { logNotFound } from "./route-diagnostics.js";
 export class HttpError extends Error {
   constructor(
     public status: number,
@@ -12,11 +13,12 @@ export class HttpError extends Error {
 }
 export const errorHandler: ErrorRequestHandler = (
   error: unknown,
-  _request,
+  request,
   response,
   _next,
 ) => {
   if (error instanceof HttpError) {
+    if (error.status === 404) logNotFound(request, response);
     response
       .status(error.status)
       .json({
