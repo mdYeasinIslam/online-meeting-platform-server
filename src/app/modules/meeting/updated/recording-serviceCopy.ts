@@ -134,6 +134,16 @@ export class RecordingServiceCopy {
       throw new HttpError(503, "Private recording storage is unavailable.");
     await this.provider!.delete(key, () => this.reserveB2Usage(0, 1));
   }
+  /** Shared tombstone and private object deletion lifecycle for owner and admin actions. */
+  async deleteRecording(row: RecordingDocumentCopy) {
+    if (row.deletedAt) return;
+    if (row.open) throw new HttpError(409, "Wait for provider completion before deleting a recording.");
+    row.deleting = true;
+    await row.save();
+    await this.deleteObject(row.objectKey);
+    row.deletedAt = new Date();
+    await row.save();
+  }
   /** Verify and promote a failed record whose LiveKit output was already uploaded. */
   async recoverFailed(recordingId: string, hostId: string) {
     this.ready();

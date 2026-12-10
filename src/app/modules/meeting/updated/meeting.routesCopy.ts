@@ -70,6 +70,9 @@ async function rememberGuestAdmission(req: import("express").Request, roomId: st
   req.session.guestMeetingAdmissions = admissions;
   await saveSession(req);
 }
+function isGuestSessionOwner(req: import("express").Request, record: { _id: unknown; userId?: string | null }, roomId: string) {
+  return !record.userId && req.session.guestMeetingAdmissions?.[roomId] === String(record._id);
+}
 const safeRequest = (request: {
   _id: unknown;
   displayName: string;
@@ -254,7 +257,7 @@ export function meetingRoutesCopy(
         if (recordingNoticeAcknowledged) await Meeting.updateOne({ roomId: req.params.roomId, hostUserId: authenticated.id }, { $set: { recordingNoticeAcknowledgedAt: new Date() } });
         return res.json({ host: true });
       }
-      if (!authenticated && req.session.guestMeetingAdmissions?.[req.params.roomId]) {
+      if (req.session.guestMeetingAdmissions?.[req.params.roomId]) {
         const previous = await JoinRequestCopy.findOne({ _id: req.session.guestMeetingAdmissions[req.params.roomId], meetingId: req.params.roomId, userId: null, participantType: "guest", $or: [{ status: "accepted" }, { status: "pending", expiresAt: { $gt: new Date() } }] });
         if (previous) {
           if (recordingNoticeAcknowledged && !previous.recordingNoticeAcknowledgedAt) {
@@ -464,8 +467,9 @@ export function meetingRoutesCopy(
       const decision = Array.isArray(req.params.decision)
         ? req.params.decision[0]
         : req.params.decision;
-      if (!["accept", "reject"].includes(decision))
+      if (!["accept", "reject"].includes(decision)) {
         throw new HttpError(404, "Endpoint not found.");
+      }
       const meeting = await requireActive(req.params.roomId);
       if (meeting.hostUserId.toString() !== req.authUser!.id)
         throw new HttpError(
@@ -504,10 +508,22 @@ export function meetingRoutesCopy(
   );
   router.get("/:roomId/join-requests/current", optionalAuth, async (req, res) => {
     validateRoomId(req.params.roomId); await requireActive(req.params.roomId);
-    const record = req.authUser
-      ? await JoinRequestCopy.findOne({ meetingId: req.params.roomId, userId: req.authUser.id, status: "accepted" })
-      : req.session.guestMeetingAdmissions?.[req.params.roomId]
-        ? await JoinRequestCopy.findOne({ _id: req.session.guestMeetingAdmissions[req.params.roomId], meetingId: req.params.roomId, userId: null, participantType: "guest", status: "accepted" }) : null;
+    const guestRequestId = req.session.guestMeetingAdmissions?.[req.params.roomId];
+    const guestRecord = guestRequestId
+      ? await JoinRequestCopy.findOne({
+          _id: guestRequestId,
+          meetingId: req.params.roomId,
+          userId: null,
+          participantType: "guest",
+          $or: [
+            { status: "accepted" },
+            { status: "pending", expiresAt: { $gt: new Date() } },
+          ],
+        })
+      : null;
+    const record = guestRecord ?? (req.authUser
+      ? await JoinRequestCopy.findOne({ meetingId: req.params.roomId, userId: req.authUser.id, status: { $in: ["accepted", "pending"] }, $or: [{ status: "accepted" }, { expiresAt: { $gt: new Date() } }] })
+      : null);
     res.json({ request: record ? safeRequest(record) : null });
   });
   router.post("/:roomId/join-requests/:requestId/notice", async (req, res) => {
@@ -518,7 +534,7 @@ export function meetingRoutesCopy(
     const authenticatedOwner = record.userId && req.session.userId === record.userId && !!(await User.exists({ _id: req.session.userId }));
     const rawSecret = req.get("x-join-secret");
     const guestSecret = !record.userId && rawSecret && record.secretHash && matchesSecret(record.secretHash, rawSecret);
-    const guestSessionOwner = !req.session.userId && !record.userId && req.session.guestMeetingAdmissions?.[req.params.roomId] === String(record._id);
+    const guestSessionOwner = isGuestSessionOwner(req, record, req.params.roomId);
     if (!authenticatedOwner && !guestSecret && !guestSessionOwner) throw new HttpError(403, "This join request does not belong to you.");
     if (record.status !== "accepted" && record.status !== "pending") throw new HttpError(409, "This join request is no longer active.");
     record.recordingNoticeAcknowledgedAt ??= new Date();
@@ -539,7 +555,7 @@ export function meetingRoutesCopy(
       !record.userId && typeof req.get("x-join-secret") === "string" &&
       record.secretHash &&
       matchesSecret(record.secretHash, req.get("x-join-secret")!);
-    const guestSessionOwner = !req.session.userId && !record.userId && req.session.guestMeetingAdmissions?.[req.params.roomId] === String(record._id);
+    const guestSessionOwner = isGuestSessionOwner(req, record, req.params.roomId);
     if (!authenticatedOwner && !guestSecret && !guestSessionOwner)
       throw new HttpError(403, "This join request does not belong to you.");
     if (record.expiresAt <= new Date() && record.status === "pending") {
@@ -598,7 +614,7 @@ export function meetingRoutesCopy(
       raw &&
       record.secretHash &&
       matchesSecret(record.secretHash, raw);
-    const guestSessionOwner = !req.session.userId && !record.userId && req.session.guestMeetingAdmissions?.[req.params.roomId] === String(record._id);
+    const guestSessionOwner = isGuestSessionOwner(req, record, req.params.roomId);
     if (!authOwner && !guestOwner && !guestSessionOwner)
       throw new HttpError(403, "This join request does not belong to you.");
     const changed = await JoinRequestCopy.findOneAndUpdate(

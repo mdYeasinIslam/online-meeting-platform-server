@@ -17,6 +17,14 @@ const mongoUri = database.getUri("browser_tests");
 await mongoose.connect(mongoUri); await Promise.all([User.init(), Meeting.init()]);
 const store = MongoStore.create({ mongoUrl: mongoUri });
 const config = readConfig({ NODE_ENV: "test", PORT: String(port), MONGODB_URI: mongoUri, SESSION_SECRET: "browser-tests-only-session-secret-123456", FRONTEND_URL: "http://localhost:3000" });
+const mockLiveKitEnabled = process.env.E2E_MOCK_LIVEKIT === "1";
+if (mockLiveKitEnabled) {
+  config.livekit = {
+    url: "wss://livekit.browser-tests.invalid",
+    apiKey: "browser-tests-key",
+    apiSecret: "browser-tests-only-livekit-secret-1234567890",
+  };
+}
 if (process.env.DAY2_LIVEKIT === "1") {
   const environment = parse(readFileSync(new URL("../.env", import.meta.url)));
   config.livekit = readConfig({ ...environment, ...process.env, MONGODB_URI: mongoUri, SESSION_SECRET: config.sessionSecret, NODE_ENV: "test" }).livekit;
@@ -35,12 +43,18 @@ const terminator = process.env.DAY42_TESTING === "1" && config.livekit ? {
     await new RoomServiceClient(livekit.url.replace(/^ws/, "http"), livekit.apiKey, livekit.apiSecret).deleteRoom(roomId);
   },
 } : undefined;
-const server = createApp(config, store, undefined, terminator).listen(port, () => console.info("Isolated test API ready."));
+const mockProvisioner = mockLiveKitEnabled ? {
+  async createRoom(options: { name: string; maxParticipants: number }) {
+    return { maxParticipants: options.maxParticipants };
+  },
+  async listParticipants() { return []; },
+} : undefined;
+const server = createApp(config, store, mockProvisioner, terminator).listen(port, () => console.info("Isolated test API ready."));
 let closing = false;
 async function close() {
   if (closing) return; closing = true;
   server.close();
-  if (config.livekit) {
+  if (config.livekit && !mockLiveKitEnabled) {
     const rooms = new RoomServiceClient(config.livekit.url.replace(/^ws/, "http"), config.livekit.apiKey, config.livekit.apiSecret);
     for (const meeting of await Meeting.find()) {
       try { await rooms.deleteRoom(meeting.roomId); }
