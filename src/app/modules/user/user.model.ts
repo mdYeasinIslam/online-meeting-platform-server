@@ -12,6 +12,8 @@ const userSchema = new Schema(
     },
     passwordHash: { type: String, select: false },
     googleId: { type: String, unique: true, sparse: true, select: false },
+    role: { type: String, enum: ["user", "admin"], default: "user", required: true },
+    status: { type: String, enum: ["active", "disabled"], default: "active", required: true },
   },
   { timestamps: true },
 );

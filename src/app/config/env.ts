@@ -3,6 +3,9 @@ export interface AppConfig {
   production: boolean;
   mongoUri: string;
   sessionSecret: string;
+  adminSessionSecret: string;
+  adminEmails: string[];
+  adminBootstrap?: { email: string; password: string };
   frontendOrigin: string;
   apiOrigin: string;
   cookieSameSite: "lax" | "strict" | "none";
@@ -83,11 +86,55 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       apiSecret: env.LIVEKIT_API_SECRET,
     };
   }
+  const adminEmails = [
+    ...new Set(
+      (env.ADMIN_EMAILS ?? "")
+        .split(",")
+        .map((value) => value.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ];
+  if (
+    adminEmails.some(
+      (email) =>
+        email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email),
+    )
+  )
+    throw new Error(
+      "ADMIN_EMAILS must contain valid comma-separated email addresses.",
+    );
+  if (
+    production &&
+    (!env.ADMIN_SESSION_SECRET || env.ADMIN_SESSION_SECRET.length < 32)
+  )
+    throw new Error(
+      "Set ADMIN_SESSION_SECRET to a random value of at least 32 characters in production.",
+    );
+  const bootstrapEmail = env.ADMIN_BOOTSTRAP_EMAIL?.trim().toLowerCase();
+  const bootstrapPassword = env.ADMIN_BOOTSTRAP_PASSWORD;
+  if (!!bootstrapEmail !== !!bootstrapPassword)
+    throw new Error(
+      "Set both ADMIN_BOOTSTRAP_EMAIL and ADMIN_BOOTSTRAP_PASSWORD, or neither.",
+    );
+  if (
+    bootstrapEmail &&
+    (!adminEmails.includes(bootstrapEmail) ||
+      bootstrapPassword!.length < 12 ||
+      bootstrapPassword!.length > 128)
+  )
+    throw new Error(
+      "Bootstrap email must be in ADMIN_EMAILS and the bootstrap password must be 12–128 characters.",
+    );
   return {
     port,
     production,
     mongoUri: env.MONGODB_URI,
     sessionSecret: env.SESSION_SECRET,
+    adminSessionSecret: env.ADMIN_SESSION_SECRET ?? env.SESSION_SECRET,
+    adminEmails,
+    adminBootstrap: bootstrapEmail
+      ? { email: bootstrapEmail, password: bootstrapPassword! }
+      : undefined,
     frontendOrigin,
     apiOrigin,
     cookieSameSite: cookieSameSite as AppConfig["cookieSameSite"],
