@@ -100,6 +100,63 @@ test("User meeting history paginates hosted and attended meetings without reconn
   assert.equal(exactPage.meetings.length, 8); assert.equal(exactPage.hasMore, true);
 });
 
+test("User meeting details enforce ownership and paginate participant sessions", async () => {
+  const details = (await user.get("/api/dashboard/meetings/hosted-0?page=1").expect(200)).body;
+  assert.equal(details.meeting.roomId, "hosted-0");
+  assert.equal(details.meeting.host.displayName, "User");
+  assert.equal(details.pageSize, 8);
+  assert.equal(details.participants.length, 1);
+  assert.equal(details.totalParticipants, 1);
+  assert.equal(details.participantSessions, 1);
+  assert.equal(details.participantCounts.guest, 1);
+  assert.equal(details.recording, null);
+  await user.get("/api/dashboard/meetings/private").expect(404);
+});
+
+test("meeting details count unique authenticated people, guests and reconnect sessions accurately", async () => {
+  const meetings = [
+    { roomId: "details-authenticated", hostUserId: userId, status: "ended", title: "Authenticated", maxParticipants: 10, createdAt: at, startedAt: at, endedAt: new Date(at.getTime() + 3_600_000) },
+    { roomId: "details-guest", hostUserId: userId, status: "ended", title: "Guest", maxParticipants: 10, createdAt: at, startedAt: at, endedAt: new Date(at.getTime() + 3_600_000) },
+    { roomId: "details-host-absent", hostUserId: userId, status: "ended", title: "Host absent", maxParticipants: 10, createdAt: at, startedAt: at, endedAt: new Date(at.getTime() + 3_600_000) },
+  ];
+  await Meeting.insertMany(meetings);
+  const session = (meetingId: string, identity: string, accountId: string | null, suffix: string) => ({
+    meetingId, participantIdentity: identity, userId: accountId,
+    participantType: accountId ? "authenticated" as const : "guest" as const,
+    displayName: identity, joinedAt: new Date(at.getTime() + Number(suffix) * 1000),
+    joinedEventId: `${meetingId}-${identity}-${suffix}`, leftAt: new Date(at.getTime() + 60_000), durationSeconds: 60,
+  });
+  await MeetingAttendance.insertMany([
+    session("details-authenticated", userId, userId, "1"),
+    session("details-authenticated", otherId, otherId, "2"),
+    session("details-guest", userId, userId, "1"),
+    session("details-guest", otherId, otherId, "2"),
+    session("details-guest", otherId, otherId, "3"),
+    session("details-guest", "guest-identity", null, "4"),
+    // The meeting host is not counted unless a real attendance interval exists.
+    session("details-host-absent", otherId, otherId, "5"),
+  ]);
+
+  const authenticated = (await user.get("/api/dashboard/meetings/details-authenticated").expect(200)).body;
+  assert.equal(authenticated.totalParticipants, 2);
+  assert.equal(authenticated.participantSessions, 2);
+  assert.deepEqual(authenticated.participantCounts, { authenticated: 2 });
+  assert.equal(authenticated.meeting.startedAt, at.toISOString());
+  assert.equal(authenticated.meeting.endedAt, meetings[0]!.endedAt.toISOString());
+
+  const guestAndReconnect = (await user.get("/api/dashboard/meetings/details-guest").expect(200)).body;
+  assert.equal(guestAndReconnect.totalParticipants, 3);
+  assert.equal(guestAndReconnect.participantSessions, 4);
+  assert.deepEqual(guestAndReconnect.participantCounts, { authenticated: 2, guest: 1 });
+
+  const hostAbsent = (await outsider.get("/api/dashboard/meetings/details-host-absent").expect(200)).body;
+  assert.equal(hostAbsent.totalParticipants, 1);
+  assert.equal(hostAbsent.participantSessions, 1);
+  assert.deepEqual(hostAbsent.participantCounts, { authenticated: 1 });
+  await MeetingAttendance.deleteMany({ meetingId: { $in: meetings.map(meeting => meeting.roomId) } });
+  await Meeting.deleteMany({ roomId: { $in: meetings.map(meeting => meeting.roomId) } });
+});
+
 test("User participants include history beyond 500 intervals and hosted meetings, with server pagination", async () => {
   const seen = new Set<string>();
   for (let page = 1; page <= 66; page++) {

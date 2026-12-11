@@ -6,7 +6,7 @@ import { Meeting } from "../meeting/meeting.model.js";
 import { MeetingAttendance } from "../meeting/attendance.model.js";
 import { RecordingCopy } from "../meeting/updated/recording.modelCopy.js";
 import { User } from "../user/user.model.js";
-import { attendedLookup, attendanceByMeeting, pageFacet, pageInput, pageMetadata } from "../../shared/dashboard-data.js";
+import { attendedLookup, attendanceByMeeting, pageFacet, pageInput, pageMetadata, pageSize } from "../../shared/dashboard-data.js";
 
 function meetingScope(userId: string, type: "hosted" | "attended" | "all"): PipelineStage[] {
   const hostUserId = new Types.ObjectId(userId);
@@ -55,6 +55,79 @@ export function dashboardRoutes() {
     ]);
     const hostMap = new Map(hosts.map(user => [String(user._id), user.displayName]));
     res.json({ meetings: rows.map(row => ({ roomId: row.roomId, title: row.title, hostName: hostMap.get(String(row.hostUserId)) ?? "Unknown host", status: row.status, createdAt: row.createdAt, participantCount: attendance.get(row.roomId)!.intervalCount, attendance: attendance.get(row.roomId), type })), ...pageMetadata(page, result.count[0]?.total ?? 0) });
+  });
+  router.get("/meetings/:roomId", async (req, res) => {
+    const page = pageInput(req.query.page);
+    const roomId = z.string().min(1).max(200).parse(req.params.roomId);
+    const meeting = await Meeting.findOne({ roomId }).lean();
+    if (!meeting) return res.status(404).json({ error: "Meeting not found." });
+    const userId = req.authUser!.id;
+    const isHost = String(meeting.hostUserId) === userId;
+    const hasAttendance = await MeetingAttendance.exists({ meetingId: roomId, userId });
+    if (!isHost && !hasAttendance) return res.status(404).json({ error: "Meeting not found." });
+    const [host, participantSessions, uniqueParticipants, participants, recording] = await Promise.all([
+      User.findById(meeting.hostUserId).select("displayName email").lean(),
+      MeetingAttendance.countDocuments({ meetingId: roomId }),
+      MeetingAttendance.aggregate<{ _id: "authenticated" | "guest"; count: number }>([
+        { $match: { meetingId: roomId } },
+        { $group: { _id: {
+          type: "$participantType",
+          // Authenticated identities are deduplicated by verified account ID;
+          // guests use the stable LiveKit identity recorded for their admission.
+          person: { $cond: [
+            { $eq: ["$participantType", "authenticated"] },
+            { $ifNull: ["$userId", "$participantIdentity"] },
+            "$participantIdentity",
+          ] },
+        } } },
+        { $group: { _id: "$_id.type", count: { $sum: 1 } } },
+      ]),
+      MeetingAttendance.find({ meetingId: roomId })
+        .sort({ joinedAt: 1, _id: 1 })
+        .skip((page - 1) * pageSize)
+        .limit(pageSize)
+        .select("displayName participantType joinedAt leftAt durationSeconds incomplete leaveReason")
+        .lean(),
+      RecordingCopy.findOne({ roomId, deletedAt: null })
+        .sort({ createdAt: -1 })
+        .select("_id title status createdAt startedAt endedAt durationSeconds")
+        .lean(),
+    ]);
+    res.json({
+      meeting: {
+        roomId: meeting.roomId,
+        title: meeting.title,
+        hostUserId: String(meeting.hostUserId),
+        status: meeting.status,
+        createdAt: meeting.createdAt,
+        startedAt: meeting.startedAt ?? null,
+        endedAt: meeting.endedAt,
+        maxParticipants: meeting.maxParticipants,
+        host: host ? { displayName: host.displayName, ...(isHost && host.email ? { email: host.email } : {}) } : null,
+      },
+      participants: participants.map(participant => ({
+        displayName: participant.displayName,
+        participantType: participant.participantType,
+        joinedAt: participant.joinedAt,
+        leftAt: participant.leftAt,
+        durationSeconds: participant.durationSeconds,
+        incomplete: participant.incomplete,
+        leaveReason: participant.leaveReason,
+      })),
+      recording: recording ? {
+        id: String(recording._id),
+        title: recording.title,
+        status: recording.status,
+        createdAt: recording.createdAt,
+        startedAt: recording.startedAt,
+        endedAt: recording.endedAt,
+        durationSeconds: recording.durationSeconds,
+      } : null,
+      totalParticipants: uniqueParticipants.reduce((sum, row) => sum + row.count, 0),
+      participantSessions,
+      participantCounts: Object.fromEntries(uniqueParticipants.map(row => [row._id, row.count])),
+      ...pageMetadata(page, participantSessions),
+    });
   });
   router.get("/participants", async (req, res) => {
     const page = pageInput(req.query.page);

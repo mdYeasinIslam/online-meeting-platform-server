@@ -61,6 +61,16 @@ async function rebuildIdentity(meetingId: string, identity: string, session: Cli
     const current = intervals[i], next = intervals[i + 1];
     if (current.leftAt === null && (next.joinedAt as Date) > (current.joinedAt as Date)) current.incomplete = true;
   }
+  const firstValidJoin = intervals[0]?.joinedAt as Date | undefined;
+  if (firstValidJoin) {
+    // Events can arrive out of order. Keep the earliest trusted joined event,
+    // and never use meeting creation time as a substitute.
+    await Meeting.updateOne(
+      { roomId: meetingId, $or: [{ startedAt: null }, { startedAt: { $exists: false } }, { startedAt: { $gt: firstValidJoin } }] },
+      { $set: { startedAt: firstValidJoin } },
+      { session },
+    );
+  }
   // The replacement and inbox acknowledgement commit together. MongoDB readers
   // see either the prior interval set or the complete rebuilt set.
   await MeetingAttendance.deleteMany({ meetingId, participantIdentity: identity }, { session });
