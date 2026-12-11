@@ -56,6 +56,10 @@ test("guest request is private, requires host approval, and receives scoped cred
   const statusBefore = await anonymous.get(`/api/meetings/${meeting.roomId}/join-requests/${requestId}`).set("X-Join-Secret", created.body.secret).expect(200);
   assert.equal(statusBefore.body.request.status, "pending"); assert.equal(statusBefore.body.credentials, undefined);
   assert.equal((await post(host, `/api/meetings/${meeting.roomId}/join-requests/${requestId}/accept`)).status, 200);
+  const notice = await post(anonymous, `/api/meetings/${meeting.roomId}/join-requests/${requestId}/notice`, { recordingNoticeAcknowledged: true });
+  assert.equal(notice.status, 200);
+  assert.deepEqual(notice.body, { ok: true });
+  assert.equal((await post(request.agent(app), `/api/meetings/${meeting.roomId}/join-requests/${requestId}/notice`, { recordingNoticeAcknowledged: true })).status, 403);
   const accepted = await anonymous.get(`/api/meetings/${meeting.roomId}/join-requests/${requestId}`).set("X-Join-Secret", created.body.secret).expect(200);
   assert.equal(accepted.body.request.status, "accepted"); assert.equal(accepted.body.credentials.roomId, meeting.roomId); assert.equal(typeof accepted.body.credentials.token, "string");
   assert.equal((await request.agent(app).get(`/api/meetings/${meeting.roomId}/join-requests/${requestId}`).expect(403)).body.credentials, undefined);
@@ -219,7 +223,7 @@ test("invalid admission decisions return a correlated 404", async () => {
   assert.deepEqual(diagnostic[1], {
     requestId: response.headers["x-request-id"],
     method: "POST",
-    path: `/api/meetings/${meeting.roomId}/join-requests/${created.body.request.id}/approve`,
+    path: "/:roomId/join-requests/:requestId/:decision",
     status: 404,
     source: "route:/:roomId/join-requests/:requestId/:decision",
   });
