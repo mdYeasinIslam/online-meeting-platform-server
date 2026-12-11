@@ -141,6 +141,11 @@ test("register/login/create/invite/logout/login flow, ownership and token scopin
   const login = await post(host, "/api/auth/login", credentials);
   assert.equal(login.status, 200); assert.equal(login.body.user.id, hostId);
   await host.get("/api/auth/me").expect(200);
+  assert.equal((await post(host, "/api/auth/change-password", { currentPassword: "wrong password", newPassword: "new safe password 123" })).status, 400);
+  assert.equal((await post(host, "/api/auth/change-password", { currentPassword: credentials.password, newPassword: "new safe password 123" })).status, 200);
+  assert.equal((await post(host, "/api/auth/change-password", { currentPassword: "new safe password 123", newPassword: "new safe password 123" })).status, 400);
+  await post(host, "/api/auth/logout");
+  assert.equal((await post(host, "/api/auth/login", { ...credentials, password: "new safe password 123" })).status, 200);
 });
 test("LiveKit missing configuration and mismatched capacity fail instead of issuing tokens", async () => {
   const meeting = { roomId: randomUUID(), maxParticipants: 7 };

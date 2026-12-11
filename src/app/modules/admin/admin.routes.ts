@@ -263,11 +263,11 @@ export function adminRoutes(
     const [hosted, attended] = await Promise.all([
       Meeting.find({ hostUserId: user._id })
         .sort({ createdAt: -1, _id: -1 })
-        .limit(20)
+        .limit(8)
         .lean(),
       MeetingAttendance.find({ userId: String(user._id) })
         .sort({ joinedAt: -1, _id: -1 })
-        .limit(20)
+        .limit(8)
         .lean(),
     ]);
     res.json({
