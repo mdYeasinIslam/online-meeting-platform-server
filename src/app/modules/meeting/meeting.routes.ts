@@ -58,7 +58,7 @@ export function meetingRoutes(
     const query = z
       .object({ page: z.coerce.number().int().min(1).max(10000).default(1) })
       .parse(request.query);
-    const pageSize = 20;
+    const pageSize = 8;
     const meetings = await Meeting.find({ hostUserId: request.authUser!.id })
       .sort({ createdAt: -1, _id: -1 })
       .skip((query.page - 1) * pageSize)

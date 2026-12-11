@@ -29,6 +29,9 @@ const meetingSchema = new Schema(
       required: true,
     },
     conversationSequence: { type: Number, default: 0, min: 0 },
+    // Set from the first verified participant-connected attendance event.
+    // Older records remain null; creation time is not a meeting start time.
+    startedAt: { type: Date, default: null },
     endedAt: { type: Date, default: null },
     endedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
     // Notice acknowledgement is distinct from consent to any specific recording.
@@ -75,6 +78,7 @@ export function publicMeeting(meeting: {
   status?: string | null;
   maxParticipants: number;
   createdAt: Date;
+  startedAt?: Date | null;
   endedAt?: Date | null;
   endedBy?: { toString(): string } | null;
 }) {
@@ -85,6 +89,7 @@ export function publicMeeting(meeting: {
     status: effectiveStatus(meeting),
     maxParticipants: meeting.maxParticipants,
     createdAt: meeting.createdAt.toISOString(),
+    startedAt: meeting.startedAt?.toISOString() ?? null,
     endedAt: meeting.endedAt?.toISOString() ?? null,
     endedBy: meeting.endedBy?.toString() ?? null,
   };
