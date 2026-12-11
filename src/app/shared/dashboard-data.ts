@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { PipelineStage } from "mongoose";
 import { MeetingAttendance } from "../modules/meeting/attendance.model.js";
 
-export const pageSize = 20;
+export const pageSize = 8;
 export const pageInput = (value: unknown) => z.coerce.number().int().min(1).max(Math.floor(Number.MAX_SAFE_INTEGER / pageSize)).default(1).parse(value);
 export const pageMetadata = (page: number, total: number) => ({ page, pageSize, total, hasMore: page * pageSize < total });
 export const pageFacet = (page: number): PipelineStage => ({

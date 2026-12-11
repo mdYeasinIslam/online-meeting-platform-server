@@ -61,15 +61,15 @@ test("Admin lists paginate with deterministic tie ordering and accurate metadata
   for (const endpoint of ["users", "meetings", "participants", "recordings", "activity"]) {
     const first = (await admin.get(`/api/admin/${endpoint}?page=1`).expect(200)).body;
     const second = (await admin.get(`/api/admin/${endpoint}?page=2`).expect(200)).body;
-    assert.equal(first.pageSize, 20); assert.equal(first.page, 1); assert.equal(second.page, 2);
-    assert.equal(first.items.length, 20); assert.ok(second.items.length > 0); assert.equal(first.hasMore, true);
+    assert.equal(first.pageSize, 8); assert.equal(first.page, 1); assert.equal(second.page, 2);
+    assert.equal(first.items.length, 8); assert.ok(second.items.length > 0); assert.equal(first.hasMore, true);
     assert.equal(first.total, second.total);
     const id = (row: Record<string, string>) => row.id ?? row._id ?? row.roomId;
     const ids = new Set(first.items.map(id));
     assert.ok(second.items.every((row: Record<string, string>) => !ids.has(id(row))), endpoint);
     const again = (await admin.get(`/api/admin/${endpoint}?page=2`).expect(200)).body;
     assert.deepEqual(second.items.map(id), again.items.map(id));
-    const last = (await admin.get(`/api/admin/${endpoint}?page=${Math.ceil(first.total / 20)}`).expect(200)).body;
+    const last = (await admin.get(`/api/admin/${endpoint}?page=${Math.ceil(first.total / 8)}`).expect(200)).body;
     assert.equal(last.hasMore, false);
   }
 });
@@ -77,11 +77,11 @@ test("Admin lists paginate with deterministic tie ordering and accurate metadata
 test("Admin supported search/role/status/meeting filters persist across pages", async () => {
   for (const page of [1, 2, 3]) {
     const result = (await admin.get("/api/admin/users").query({ search: "[literal]", role: "user", status: "disabled", page }).expect(200)).body;
-    assert.equal(result.total, 41); assert.equal(result.items.length, page === 3 ? 1 : 20);
+    assert.equal(result.total, 41); assert.equal(result.items.length, page === 3 ? 8 : 8);
     assert.ok(result.items.every((row: { status: string; role: string }) => row.status === "disabled" && row.role === "user"));
   }
   const active = (await admin.get("/api/admin/meetings?status=active&page=2").expect(200)).body;
-  assert.equal(active.total, 24); assert.equal(active.items.length, 4); assert.ok(active.items.every((row: { status: string }) => row.status === "active"));
+  assert.equal(active.total, 24); assert.equal(active.items.length, 8); assert.ok(active.items.every((row: { status: string }) => row.status === "active"));
   const participants = (await admin.get("/api/admin/participants?meetingId=attended-0").expect(200)).body;
   assert.equal(participants.total, 3); assert.ok(participants.items.every((row: { meetingId: string }) => row.meetingId === "attended-0"));
   const empty = (await admin.get("/api/admin/users?search=does-not-exist").expect(200)).body;
@@ -91,26 +91,26 @@ test("Admin supported search/role/status/meeting filters persist across pages", 
 
 test("User meeting history paginates hosted and attended meetings without reconnect duplication", async () => {
   const hosted = (await user.get("/api/dashboard/meetings?type=hosted&page=2").expect(200)).body;
-  assert.equal(hosted.total, 24); assert.equal(hosted.pageSize, 20); assert.equal(hosted.meetings.length, 4); assert.equal(hosted.hasMore, false);
+    assert.equal(hosted.total, 24); assert.equal(hosted.pageSize, 8); assert.equal(hosted.meetings.length, 8); assert.equal(hosted.hasMore, true);
   assert.ok(hosted.meetings.every((row: { type: string }) => row.type === "hosted"));
-  const attended = (await user.get("/api/dashboard/meetings?type=attended&page=26").expect(200)).body;
-  assert.equal(attended.total, 501); assert.equal(attended.meetings.length, 1); assert.equal(attended.hasMore, false);
-  assert.equal(attended.meetings[0].roomId, "attended-0");
+  const attended = (await user.get("/api/dashboard/meetings?type=attended&page=63").expect(200)).body;
+  assert.equal(attended.total, 501); assert.equal(attended.meetings.length, 5); assert.equal(attended.hasMore, false);
+  assert.ok(attended.meetings.some((row: { roomId: string }) => row.roomId === "attended-0"));
   const exactPage = (await user.get("/api/dashboard/meetings?type=attended&page=25").expect(200)).body;
-  assert.equal(exactPage.meetings.length, 20); assert.equal(exactPage.hasMore, true);
+  assert.equal(exactPage.meetings.length, 8); assert.equal(exactPage.hasMore, true);
 });
 
 test("User participants include history beyond 500 intervals and hosted meetings, with server pagination", async () => {
   const seen = new Set<string>();
-  for (let page = 1; page <= 27; page++) {
+  for (let page = 1; page <= 66; page++) {
     const result = (await user.get(`/api/dashboard/participants?page=${page}`).expect(200)).body;
-    assert.equal(result.total, 524); assert.equal(result.pageSize, 20);
-    assert.equal(result.items.length, page === 27 ? 4 : 20);
-    assert.equal(result.hasMore, page < 27);
+    assert.equal(result.total, 524); assert.equal(result.pageSize, 8);
+    assert.equal(result.items.length, page === 66 ? 4 : 8);
+    assert.equal(result.hasMore, page < 66);
     for (const item of result.items) { assert.ok(!seen.has(item.id)); seen.add(item.id); assert.notEqual(item.meetingId, "private"); assert.equal(item.durationSeconds, null); }
   }
   assert.equal(seen.size, 524);
-  const last = (await user.get("/api/dashboard/participants?page=27").expect(200)).body;
+  const last = (await user.get("/api/dashboard/participants?page=66").expect(200)).body;
   assert.ok(last.items.some((item: { meetingId: string }) => item.meetingId === "attended-0"));
   const overview = (await user.get("/api/dashboard/overview").expect(200)).body;
   assert.equal(overview.counts.participants, 524); assert.equal(overview.counts.attendedMeetings, 501);
@@ -123,7 +123,7 @@ test("User authorization ignores client user IDs and recording pages expose only
     await request(app).get(endpoint).expect(401);
   }
   const recordings = (await user.get("/api/recordings?page=2").expect(200)).body;
-  assert.equal(recordings.total, 23); assert.equal(recordings.recordings.length, 3); assert.equal(recordings.hasMore, false);
+  assert.equal(recordings.total, 23); assert.equal(recordings.recordings.length, 8); assert.equal(recordings.hasMore, true);
   assert.doesNotMatch(JSON.stringify(recordings), /objectKey|private\/object|signedUrl|consents|passwordHash/);
   const attended = (await outsider.get("/api/dashboard/meetings?type=attended").expect(200)).body;
   assert.equal(attended.total, 0);
