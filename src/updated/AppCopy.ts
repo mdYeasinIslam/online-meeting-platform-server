@@ -49,15 +49,16 @@ export function createAppCopy(
   app.use(assignRequestId);
   app.use(helmet());
   app.use(
-    cors({
-      origin: [
-        config.frontendOrigin,
-        "http://localhost:3000",
-        "http://192.168.10.186:3000",
-      ],
-      credentials: true,
-    }),
-  );
+     cors({
+       origin: [
+         config.frontendOrigin,
+         "https://let-talk.vercel.app",
+         "http://localhost:3000",
+         "http://192.168.10.186:3000",
+       ],
+       credentials: true,
+     }),
+   );
   // LiveKit signs the raw body. This route uses provider authentication rather
   // than browser cookies/CSRF, and must precede the JSON parser.
   app.use(

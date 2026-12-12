@@ -84,7 +84,8 @@ test("register/login/create/invite/logout/login flow, ownership and token scopin
   assert.equal(registered.status, 201);
   assert.notEqual(registered.headers["set-cookie"]?.[0]?.split(";")[0], beforeSession.headers["set-cookie"]?.[0]?.split(";")[0]);
   const hostId = registered.body.user.id;
-  assert.deepEqual(Object.keys(registered.body.user).sort(), ["displayName", "email", "id"]);
+  assert.deepEqual(Object.keys(registered.body.user).sort(), ["displayName", "email", "hasLocalPassword", "id"]);
+  assert.equal(registered.body.user.hasLocalPassword, true);
   assert.equal(registered.body.user.email, "host@example.com");
   const saved = await User.findById(hostId).select("+passwordHash");
   assert.ok(saved?.passwordHash?.startsWith("scrypt-v1:"));
@@ -146,6 +147,25 @@ test("register/login/create/invite/logout/login flow, ownership and token scopin
   assert.equal((await post(host, "/api/auth/change-password", { currentPassword: "new safe password 123", newPassword: "new safe password 123" })).status, 400);
   await post(host, "/api/auth/logout");
   assert.equal((await post(host, "/api/auth/login", { ...credentials, password: "new safe password 123" })).status, 200);
+});
+test("password API rejects accounts without a stored local credential and /me reports actual credential state", async () => {
+  const agent = request.agent(app);
+  const registered = await post(agent, "/api/auth/register", { email: "oauth-only@example.com", displayName: "OAuth only", password: "temporary local password 123" });
+  assert.equal(registered.status, 201);
+  const userId = registered.body.user.id as string;
+  // A linked Google identity does not remove eligibility while a local credential still exists.
+  await User.updateOne({ _id: userId }, { $set: { googleId: "google-only-provider-id" } });
+  const session = await agent.get("/api/auth/me").expect(200);
+  assert.equal(session.body.user.hasLocalPassword, true);
+  assert.equal((await post(agent, "/api/auth/change-password", { currentPassword: "temporary local password 123", newPassword: "updated local password 123" })).status, 200);
+  // Model a Google-only account after its local credential has been removed; the signed-in session remains valid.
+  await User.updateOne({ _id: userId }, { $unset: { passwordHash: 1 } });
+  const googleOnlySession = await agent.get("/api/auth/me").expect(200);
+  assert.equal(googleOnlySession.body.user.hasLocalPassword, false);
+  const rejected = await post(agent, "/api/auth/change-password", { currentPassword: "updated local password 123", newPassword: "a new local password 123" });
+  assert.equal(rejected.status, 409);
+  assert.equal(rejected.body.code, "PASSWORD_NOT_CONFIGURED");
+  assert.equal((await User.findById(userId).select("+passwordHash"))?.passwordHash, undefined);
 });
 test("LiveKit missing configuration and mismatched capacity fail instead of issuing tokens", async () => {
   const meeting = { roomId: randomUUID(), maxParticipants: 7 };

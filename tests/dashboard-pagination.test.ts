@@ -148,6 +148,9 @@ test("meeting details count unique authenticated people, guests and reconnect se
   assert.equal(guestAndReconnect.totalParticipants, 3);
   assert.equal(guestAndReconnect.participantSessions, 4);
   assert.deepEqual(guestAndReconnect.participantCounts, { authenticated: 2, guest: 1 });
+  const reconnect = guestAndReconnect.participants.find((row: { displayName: string; joinedAt: string }) => row.displayName === otherId && row.joinedAt !== at.toISOString());
+  assert.equal(reconnect.sessionCount, 2);
+  assert.equal(reconnect.email, "other@example.com");
 
   const hostAbsent = (await outsider.get("/api/dashboard/meetings/details-host-absent").expect(200)).body;
   assert.equal(hostAbsent.totalParticipants, 1);
@@ -196,6 +199,11 @@ test("Historical missing attendance is unavailable; observed intervals do not im
   assert.deepEqual(adminRows.find((row: { roomId: string }) => row.roomId === "historical").attendance, historical.attendance);
   const observed = userRows.find((row: { roomId: string }) => row.roomId !== "historical");
   assert.deepEqual(observed.attendance, { state: "available", coverage: "unknown", intervalCount: 1 });
+  const details = (await user.get("/api/dashboard/meetings/historical?page=1").expect(200)).body;
+  assert.deepEqual(details.attendance, { state: "unavailable", coverage: "unknown" });
+  assert.equal(details.totalParticipants, null);
+  assert.equal(details.participantSessions, null);
+  assert.equal(details.participantCounts, null);
 });
 
 test("Confirmed zero requires explicit complete coverage; unknown empty history never claims zero", () => {
