@@ -54,6 +54,7 @@ const credentialsUser = (id: string, displayName: string) => ({
   id,
   displayName,
   email: "",
+  hasLocalPassword: false,
 });
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");

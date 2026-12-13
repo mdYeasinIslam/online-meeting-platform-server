@@ -7,7 +7,7 @@ import request from "supertest";
 import MongoStore from "connect-mongo";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import { EgressStatus, type EgressInfo } from "livekit-server-sdk";
-import { createAppCopy } from "../../src/updated/AppCopy.js";
+import { createAppCopy } from "../../src/App.js";
 import { readConfig } from "../../src/app/config/env.js";
 import { Meeting } from "../../src/app/modules/meeting/meeting.model.js";
 import { User } from "../../src/app/modules/user/user.model.js";
@@ -30,6 +30,10 @@ let memberAgent: ReturnType<typeof request.agent>;
 let people: string[];
 let startCalls = 0;
 let headFails = false;
+let headFailuresRemaining = 0;
+let headContentType = "video/mp4";
+let deleteFailure: Error | null = null;
+let deleteBeforeFailure = false;
 const quota = () => readRecordingConfigCopy({ RECORDING_ENABLED: "true", RECORDING_LIVEKIT_PLAN: "build", RECORDING_B2_PRIVATE_BUCKET_VERIFIED: "true", RECORDING_B2_ZERO_DOLLAR_CAPS_VERIFIED: "true", RECORDING_QUOTA_VERIFIED_AT: new Date().toISOString(), RECORDING_LIVEKIT_REMAINING_SECONDS: "3600", RECORDING_B2_REMAINING_BYTES: "10000000000", RECORDING_B2_REMAINING_DOWNLOAD_BYTES: "1000000000", RECORDING_B2_REMAINING_CLASS_B: "2500", RECORDING_B2_REMAINING_CLASS_C: "2500", B2_BUCKET: "video-conference", B2_REGION: "us-east-005", B2_ENDPOINT: "https://s3.us-east-005.backblazeb2.com", B2_APPLICATION_KEY_ID: "test", B2_APPLICATION_KEY: "test" })!;
 const jobs = new Map<string, EgressResultCopy>();
 const provider: RecordingProviderCopy = {
@@ -37,9 +41,14 @@ const provider: RecordingProviderCopy = {
   async start(roomId, key) { startCalls++; const result = { id: randomUUID(), roomId, status: "recording" as const, file: { key, size: 0, duration: 0, startedAt: null, endedAt: null } }; jobs.set(result.id, result); return result; },
   async list(roomId) { return [...jobs.values()].filter(job => job.roomId === roomId); },
   async stop(id) { return jobs.get(id)!; },
-  async head() { if (headFails) throw new Error("object not visible yet"); return { size: 389560, contentType: "video/mp4" }; },
+  async head() { if (headFails || headFailuresRemaining > 0) { headFailuresRemaining--; throw new Error("object not visible yet"); } return { size: 389560, contentType: headContentType }; },
   async url() { return "https://private.invalid/signed"; },
-  async delete(_key, beforeListPage) { await beforeListPage(); },
+  async delete(_key, beforeListPage, onVersionDeleted) {
+    await beforeListPage();
+    if (deleteFailure && deleteBeforeFailure) throw deleteFailure;
+    if (deleteFailure) { await onVersionDeleted?.(); throw deleteFailure; }
+    await onVersionDeleted?.();
+  },
 };
 
 before(async () => {
@@ -61,7 +70,7 @@ before(async () => {
 });
 beforeEach(async () => {
   await Promise.all([Meeting.deleteMany({}), JoinRequestCopy.deleteMany({}), RecordingCopy.deleteMany({}), RecordingBudgetCopy.deleteMany({}), RecordingDailyBudgetCopy.deleteMany({})]);
-  people = [hostId]; startCalls = 0; headFails = false; jobs.clear();
+  people = [hostId]; startCalls = 0; headFails = false; headFailuresRemaining = 0; headContentType = "video/mp4"; deleteFailure = null; deleteBeforeFailure = false; jobs.clear();
 });
 after(async () => { service?.close(); await store?.close(); await mongoose.disconnect(); await db?.stop(); });
 
@@ -142,6 +151,51 @@ test("stop finalization remains processing until exact MP4 metadata is verified 
   assert.equal(row.sizeBytes, 389560);
 });
 
+test("transient HEAD failures remain processing and complete after a later retry", async () => {
+  const roomId = randomUUID();
+  await Meeting.create({ roomId, hostUserId: hostId, title: "Transient", recordingNoticeAcknowledgedAt: new Date() });
+  const row = await service.start(roomId, hostId);
+  const complete = { id: row.egressId!, roomId, status: "completed" as const, file: { key: row.objectKey, size: 389560, duration: 10, startedAt: new Date(), endedAt: new Date() } };
+  headFailuresRemaining = 1;
+  await service.apply(row, complete);
+  assert.equal(row.status, "processing");
+  row.lastHeadAttemptAt = new Date(Date.now() - 60_000);
+  await service.apply(row, complete);
+  assert.equal(row.status, "completed");
+});
+
+test("octet-stream storage is accepted when the verified size matches", async () => {
+  const roomId = randomUUID();
+  await Meeting.create({ roomId, hostUserId: hostId, title: "Octet", recordingNoticeAcknowledgedAt: new Date() });
+  const row = await service.start(roomId, hostId);
+  headContentType = "application/octet-stream";
+  await service.apply(row, { id: row.egressId!, roomId, status: "completed", file: { key: row.objectKey, size: 389560, duration: 10, startedAt: new Date(), endedAt: new Date() } });
+  assert.equal(row.status, "completed");
+});
+
+test("storage size mismatch fails without accepting the recording", async () => {
+  const roomId = randomUUID();
+  await Meeting.create({ roomId, hostUserId: hostId, title: "Mismatch", recordingNoticeAcknowledgedAt: new Date() });
+  const row = await service.start(roomId, hostId);
+  provider.head = async () => ({ size: 1, contentType: "video/mp4" });
+  await service.apply(row, { id: row.egressId!, roomId, status: "completed", file: { key: row.objectKey, size: 389560, duration: 10, startedAt: new Date(), endedAt: new Date() } });
+  assert.equal(row.status, "failed");
+  assert.match(row.failure ?? "", /content length mismatch/i);
+  provider.head = async () => ({ size: 389560, contentType: headContentType });
+});
+
+test("finalization window expiry marks an unverifiable recording failed", async () => {
+  const roomId = randomUUID();
+  await Meeting.create({ roomId, hostUserId: hostId, title: "Timeout", recordingNoticeAcknowledgedAt: new Date() });
+  const row = await service.start(roomId, hostId);
+  row.finalizationStartedAt = new Date(Date.now() - 11 * 60_000);
+  await row.save();
+  headFails = true;
+  await service.apply(row, { id: row.egressId!, roomId, status: "completed", file: { key: row.objectKey, size: 389560, duration: 10, startedAt: new Date(), endedAt: new Date() } });
+  assert.equal(row.status, "failed");
+  assert.match(row.failure ?? "", /timed out|verification failed/i);
+});
+
 test("failed uploaded recording can be recovered idempotently after B2 verification", async () => {
   const roomId = randomUUID();
   await Meeting.create({ roomId, hostUserId: hostId, title: "Recovery", recordingNoticeAcknowledgedAt: new Date() });
@@ -184,4 +238,39 @@ test("B2 deletion walks exact-key versions and delete markers across pages", asy
   }, async version => { removed.push(version); }, async () => {});
   assert.deepEqual(removed, ["v1", "marker"]);
   assert.deepEqual(markers, [undefined, key]);
+});
+
+test("storage deletion maps provider errors to a retryable 502 and resets deleting before first version", async () => {
+  const roomId = randomUUID();
+  await Meeting.create({ roomId, hostUserId: hostId, title: "Delete failure", recordingNoticeAcknowledgedAt: new Date() });
+  const row = await service.start(roomId, hostId);
+  row.status = "completed";
+  row.open = false;
+  row.sizeBytes = 389560;
+  row.deleting = false;
+  await row.save();
+  const providerError = Object.assign(new Error("access denied"), { name: "AccessDenied", Code: "AccessDenied", $metadata: { httpStatusCode: 403 } });
+  deleteFailure = providerError;
+  deleteBeforeFailure = true;
+  await assert.rejects(service.deleteRecording(row), (error: unknown) => {
+    assert.equal((error as { status: number }).status, 502);
+    assert.equal((error as { code: string }).code, "RECORDING_STORAGE_DELETE_FAILED");
+    return true;
+  });
+  assert.equal(row.deleting, false);
+  assert.equal(row.deletedAt, null);
+});
+
+test("storage deletion keeps deleting state after a partial version deletion", async () => {
+  const roomId = randomUUID();
+  await Meeting.create({ roomId, hostUserId: hostId, title: "Partial delete", recordingNoticeAcknowledgedAt: new Date() });
+  const row = await service.start(roomId, hostId);
+  row.status = "completed";
+  row.open = false;
+  row.sizeBytes = 389560;
+  await row.save();
+  deleteFailure = new Error("network failure after first delete");
+  await assert.rejects(service.deleteRecording(row), /Could not delete the stored video/);
+  assert.equal(row.deleting, true);
+  assert.equal(row.deletedAt, null);
 });

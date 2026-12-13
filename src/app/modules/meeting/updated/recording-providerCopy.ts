@@ -32,7 +32,7 @@ export interface RecordingProviderCopy {
   stop(egressId: string): Promise<EgressResultCopy>;
   head(key: string): Promise<{ size: number; contentType: string }>;
   url(key: string, download: boolean): Promise<string>;
-  delete(key: string, beforeListPage: () => Promise<void>): Promise<void>;
+  delete(key: string, beforeListPage: () => Promise<void>, onVersionDeleted?: () => Promise<void>): Promise<void>;
 }
 
 export function egressResultCopy(info: EgressInfo): EgressResultCopy {
@@ -159,11 +159,11 @@ export function recordingProviderCopy(app: AppConfig, config: RecordingConfigCop
       return getSignedUrl(s3, new GetObjectCommand({ ...object(key), ResponseContentType: "video/mp4",
         ResponseContentDisposition: `${download ? "attachment" : "inline"}; filename="meeting-recording.mp4"` }), { expiresIn: 300 });
     },
-    async delete(key, beforeListPage) {
+    async delete(key, beforeListPage, onVersionDeleted) {
       await deleteAllObjectVersionsCopy(
         key,
         async (markers) => s3.send(new ListObjectVersionsCommand({ Bucket: config.B2_BUCKET, Prefix: key, ...markers, MaxKeys: 1000 })),
-        async (versionId) => { await beforeListPage(); await s3.send(new DeleteObjectCommand({ ...object(key), VersionId: versionId })); },
+        async (versionId) => { await beforeListPage(); await s3.send(new DeleteObjectCommand({ ...object(key), VersionId: versionId })); await onVersionDeleted?.(); },
         beforeListPage,
       );
     },
