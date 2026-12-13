@@ -60,7 +60,7 @@ export function authRoutes(
       passwordHash: await hashPassword(input.password),
     });
     await establishSession(request, user.id);
-    response.status(201).json({ user: publicUser(user) });
+    response.status(201).json({ user: publicUser(user, true) });
   });
   router.post("/login", limiter, async (request, response) => {
     const input = credentials.parse(request.body);
@@ -74,7 +74,7 @@ export function authRoutes(
     if (!user || !matches)
       throw new HttpError(401, "Invalid email or password.");
     await establishSession(request, user.id);
-    response.json({ user: publicUser(user) });
+    response.json({ user: publicUser(user, true) });
   });
   router.post("/change-password", limiter, requireAuth, async (request, response) => {
     const input = z.object({
@@ -92,7 +92,7 @@ export function authRoutes(
     user.passwordHash = await hashPassword(input.newPassword);
     await user.save();
     await establishSession(request, user.id);
-    response.json({ user: publicUser(user) });
+    response.json({ user: publicUser(user, true) });
   });
   router.post("/logout", async (request, response) => {
     await new Promise<void>((resolve, reject) =>
@@ -106,8 +106,11 @@ export function authRoutes(
     });
     response.status(204).end();
   });
-  router.get("/me", requireAuth, (request, response) => {
-    response.json({ user: request.authUser });
+  router.get("/me", requireAuth, async (request, response) => {
+    const user = await User.findById(request.authUser!.id).select("+passwordHash");
+    if (!user || user.status !== "active")
+      throw new HttpError(401, "Your session is no longer valid. Please sign in.");
+    response.json({ user: publicUser(user, true) });
   });
   router.get("/google", limiter, async (request, response, next) => {
     if (!config.google)

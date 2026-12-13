@@ -123,7 +123,7 @@ Reference: [Express sessions](https://expressjs.com/en/resources/middleware/sess
 
 ## Render deployment
 
-The configured build compiles `src/updated/serverCopy.ts` into `dist/updated/serverCopy.js` (`rootDir: ./src`, `outDir: dist`). Keep this output path aligned with `npm start` and `package.json` main. A rootDir of `./` instead emits `dist/src/updated/serverCopy.js` and causes a missing entrypoint on a clean deployment.
+The configured build compiles `src/server.ts` into `dist/server.js` (`rootDir: ./src`, `outDir: dist`). Keep this output path aligned with `npm start` and `package.json` main. A rootDir of `./` instead emits `dist/src/server.js` and causes a missing entrypoint on a clean deployment.
 
 For the separate `online-meeting-platform-server` GitHub repository:
 
@@ -143,7 +143,7 @@ References: [Render Node deployment](https://render.com/docs/deploy-node-express
 
 ## Phase 6.2 admission and active-meeting conversation
 
-`npm run dev` still starts `src/updated/serverCopy.ts`. Configure the existing `.env`
+`npm run dev` still starts `src/server.ts`. Configure the existing `.env`
 with local MongoDB, session, frontend origin and LiveKit settings; no new backend
 services or environment variables are required. The frontend now uses normal
 `npm run dev` for localhost-only automatic six-phrase recognition. No model templates,
@@ -208,9 +208,8 @@ revocation guarantee is claimed.
 Focused isolated verification:
 `node --import tsx --test tests/updated/*.testCopy.ts`; then `npm run typecheck`,
 `npm run lint`, `npm run build`. These tests create disposable MongoMemoryServer
-instances, never use the configured live MongoDB. The two legacy full-suite files
-currently import the removed `createApp` export from `src/App.ts`; see the Phase 6.2
-report for the unchanged baseline failure rather than changing authentication for it.
+instances, never use the configured live MongoDB. The canonical `src/App.ts` now exports `createApp`; the temporary `createAppCopy`
+alias remains for existing tests and callers during this migration.
 
 Rollback is source-only: restore the Phase 6.2 touched files from your saved review
 baseline and restart. Keep existing records; the additive counter, new collection,

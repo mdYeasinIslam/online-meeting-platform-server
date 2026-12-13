@@ -22,15 +22,18 @@ export interface PublicUser {
   id: string;
   displayName: string;
   email: string;
+  hasLocalPassword?: boolean;
 }
 export function publicUser(user: {
   _id: { toString(): string };
   displayName: string;
   email: string;
-}): PublicUser {
+  passwordHash?: string | null;
+}, includePasswordEligibility = false): PublicUser {
   return {
     id: user._id.toString(),
     displayName: user.displayName,
     email: user.email,
+    ...(includePasswordEligibility ? { hasLocalPassword: typeof user.passwordHash === "string" && user.passwordHash.length > 0 } : {}),
   };
 }
