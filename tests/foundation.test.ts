@@ -7,7 +7,7 @@ import mongoose from "mongoose";
 import MongoStore from "connect-mongo";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import { TokenVerifier } from "livekit-server-sdk";
-import { createAppCopy as createApp } from "../src/updated/AppCopy.js";
+import { createAppCopy as createApp } from "../src/App.js";
 import { readConfig } from "../src/app/config/env.js";
 import { User } from "../src/app/modules/user/user.model.js";
 import { Meeting } from "../src/app/modules/meeting/meeting.model.js";
@@ -44,6 +44,19 @@ test("safe return destinations preserve only valid meeting links", () => {
   const path = `/meeting/${randomUUID()}`;
   assert.equal(safeReturnPath(path), path);
   for (const value of ["https://evil.example", "//evil.example", "/\\evil.example", "/meeting/invalid", [path], null]) assert.equal(safeReturnPath(value), "/");
+});
+test("health reports only status and the short Render commit when available", async () => {
+  const previousCommit = process.env.RENDER_GIT_COMMIT;
+  process.env.RENDER_GIT_COMMIT = "abcdef123456";
+  try {
+    await request(app).get("/health").expect(200, {
+      status: "ok",
+      commit: "abcdef1",
+    });
+  } finally {
+    if (previousCommit === undefined) delete process.env.RENDER_GIT_COMMIT;
+    else process.env.RENDER_GIT_COMMIT = previousCommit;
+  }
 });
 test("password hashing uses salted hashes and rejects incorrect passwords", async () => {
   const first = await hashPassword("correct password"); const second = await hashPassword("correct password");
