@@ -4,7 +4,7 @@ import mongoose from "mongoose";
 import MongoStore from "connect-mongo";
 import { MongoMemoryReplSet } from "mongodb-memory-server";
 import { existsSync } from "node:fs";
-import { createAppCopy } from "../src/updated/AppCopy.js";
+import { createAppCopy } from "../src/App.js";
 import { readConfig } from "../src/app/config/env.js";
 import { hashPassword } from "../src/app/modules/auth/password.js";
 import { User } from "../src/app/modules/user/user.model.js";

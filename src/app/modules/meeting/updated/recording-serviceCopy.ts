@@ -25,7 +25,14 @@ import type {
   RecordingProviderCopy,
 } from "./recording-providerCopy.js";
 
-const MAX_FINALIZATION_CHECKS_COPY = 8;
+const FINALIZATION_WINDOW_MS_COPY = 10 * 60_000;
+const HEAD_BACKOFF_MS_COPY = (checks: number) =>
+  Math.min(30_000, 1000 * 2 ** Math.min(Math.max(checks - 1, 0), 5));
+const acceptedContentTypeCopy = (value: string) =>
+  ["video/mp4", "application/octet-stream", "binary/octet-stream"].includes(
+    value.trim().toLowerCase(),
+  );
+class StorageVerificationMismatchCopy extends Error {}
 const live = (result: EgressResultCopy) =>
   ["starting", "recording"].includes(result.status);
 const safeError = () =>
@@ -129,10 +136,29 @@ export class RecordingServiceCopy {
     await this.reserveB2Usage(1, 0, row.sizeBytes);
     return this.provider.url(row.objectKey, download);
   }
-  async deleteObject(key: string) {
+  async deleteObject(key: string, onVersionDeleted?: () => void) {
     if (!this.enabled)
       throw new HttpError(503, "Private recording storage is unavailable.");
-    await this.provider!.delete(key, () => this.reserveB2Usage(0, 1));
+    try {
+      await this.provider!.delete(
+        key,
+        () => this.reserveB2Usage(0, 1),
+        async () => { onVersionDeleted?.(); },
+      );
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      const details = error as { name?: unknown; Code?: unknown; $metadata?: { httpStatusCode?: unknown } };
+      console.error("Recording storage deletion failed", {
+        name: typeof details.name === "string" ? details.name : "UnknownError",
+        httpStatusCode: details.$metadata?.httpStatusCode,
+        code: details.Code,
+      });
+      throw new HttpError(
+        502,
+        "Could not delete the stored video from Backblaze. Check that the storage key allows listing and deleting files.",
+        "RECORDING_STORAGE_DELETE_FAILED",
+      );
+    }
   }
   /** Shared tombstone and private object deletion lifecycle for owner and admin actions. */
   async deleteRecording(row: RecordingDocumentCopy) {
@@ -140,7 +166,16 @@ export class RecordingServiceCopy {
     if (row.open) throw new HttpError(409, "Wait for provider completion before deleting a recording.");
     row.deleting = true;
     await row.save();
-    await this.deleteObject(row.objectKey);
+    let deletedAny = false;
+    try {
+      await this.deleteObject(row.objectKey, () => { deletedAny = true; });
+    } catch (error) {
+      if (!deletedAny) {
+        row.deleting = false;
+        await row.save();
+      }
+      throw error;
+    }
     row.deletedAt = new Date();
     await row.save();
   }
@@ -153,9 +188,13 @@ export class RecordingServiceCopy {
     if (row.open || row.status !== "failed") throw new HttpError(409, "Recording is not eligible for recovery.");
     if (!row.providerFileKey || !row.providerFileSize || !row.providerDurationSeconds)
       throw new HttpError(409, "The failed recording has no trusted provider metadata for recovery.");
+    await this.verifyFailedRow(row);
+    return row;
+  }
+  private async verifyFailedRow(row: RecordingDocumentCopy) {
     await this.reserveB2Usage(1);
     const object = await this.provider!.head(row.objectKey);
-    if (object.size !== row.providerFileSize || object.contentType.toLowerCase() !== "video/mp4")
+    if (object.size !== row.providerFileSize || !acceptedContentTypeCopy(object.contentType))
       throw new HttpError(409, "Private storage metadata does not match the completed LiveKit output.", "RECORDING_STORAGE_MISMATCH");
     row.status = "completed";
     row.sizeBytes = row.providerFileSize;
@@ -164,7 +203,6 @@ export class RecordingServiceCopy {
     row.endedAt ??= row.providerEndedAt ?? new Date();
     row.failure = null;
     await row.save();
-    return row;
   }
   async locked<T>(roomId: string, operation: () => Promise<T>) {
     const meeting = await loadMeeting(roomId);
@@ -370,9 +408,11 @@ export class RecordingServiceCopy {
       r.status = "processing";
       r.finalizationStartedAt ??= new Date();
       r.finalizationChecks = (r.finalizationChecks ?? 0) + 1;
+      const finalizationExpired =
+        Date.now() - r.finalizationStartedAt.getTime() >= FINALIZATION_WINDOW_MS_COPY;
       const f = result.file;
       if (!f) {
-        if (r.finalizationChecks >= MAX_FINALIZATION_CHECKS_COPY) {
+        if (finalizationExpired) {
           r.status = "failed";
           r.failure =
             "LiveKit finished but did not return a verifiable MP4 result.";
@@ -409,10 +449,16 @@ export class RecordingServiceCopy {
       r.providerDurationSeconds = f.duration;
       r.providerStartedAt = f.startedAt;
       r.providerEndedAt = f.endedAt;
-      if (
-        r.lastHeadAttemptAt &&
-        Date.now() - r.lastHeadAttemptAt.getTime() < 1000
-      ) {
+      if (r.lastHeadAttemptAt && Date.now() - r.lastHeadAttemptAt.getTime() < HEAD_BACKOFF_MS_COPY(r.finalizationChecks)) {
+        await r.save();
+        return;
+      }
+      if (finalizationExpired) {
+        r.status = "failed";
+        r.failure = "Private MP4 verification timed out before storage became verifiable.";
+        r.open = false;
+        r.globalSlot = undefined;
+        r.endedAt = new Date();
         await r.save();
         return;
       }
@@ -428,9 +474,9 @@ export class RecordingServiceCopy {
           b2ContentLength: object.size, b2ContentType: object.contentType,
         });
         if (object.size !== f.size)
-          throw new Error(`B2 content length mismatch (expected ${f.size}, received ${object.size}).`);
-        if (object.contentType.toLowerCase() !== "video/mp4")
-          throw new Error(`B2 content type mismatch (received ${object.contentType || "empty"}).`);
+          throw new StorageVerificationMismatchCopy(`B2 content length mismatch (expected ${f.size}, received ${object.size}).`);
+        if (!acceptedContentTypeCopy(object.contentType))
+          throw new StorageVerificationMismatchCopy(`B2 content type mismatch (received ${object.contentType || "empty"}).`);
       } catch (error) {
         const detail = error instanceof Error ? error.message : "unknown storage verification error";
         console.warn("Recording storage verification failed", {
@@ -441,7 +487,7 @@ export class RecordingServiceCopy {
           error: detail,
           status: (error as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode ?? null,
         });
-        if (r.finalizationChecks >= MAX_FINALIZATION_CHECKS_COPY) {
+        if (error instanceof StorageVerificationMismatchCopy || Date.now() - r.finalizationStartedAt.getTime() >= FINALIZATION_WINDOW_MS_COPY) {
           r.status = "failed";
           r.failure = `Private MP4 verification failed: ${detail}`;
           r.open = false;
@@ -548,14 +594,40 @@ export class RecordingServiceCopy {
     if (!this.enabled || this.ticking) return;
     this.ticking = true;
     try {
-      const rows = await RecordingCopy.find({ open: true })
+      const recoveryCutoff = new Date(Date.now() - 24 * 60 * 60_000);
+      const rows = await RecordingCopy.find({
+        $or: [
+          { open: true },
+          {
+            status: "failed",
+            open: false,
+            createdAt: { $gte: recoveryCutoff },
+            providerFileKey: { $exists: true, $ne: null },
+            providerFileSize: { $gt: 0 },
+            providerDurationSeconds: { $gt: 0 },
+          },
+        ],
+      })
         .sort({ globalSlot: -1, createdAt: 1 })
         .limit(10);
       for (const row of rows) {
         try {
           await this.locked(row.roomId, async () => {
             const r = await RecordingCopy.findById(row._id);
-            if (!r?.open) return;
+            if (!r) return;
+            if (r.status === "failed" && !r.open) {
+              if (r.createdAt < recoveryCutoff) return;
+              if (r.lastHeadAttemptAt && Date.now() - r.lastHeadAttemptAt.getTime() < 30_000) return;
+              r.lastHeadAttemptAt = new Date();
+              await r.save();
+              try {
+                await this.verifyFailedRow(r);
+              } catch {
+                // Keep failed rows retryable while their provider metadata remains available.
+              }
+              return;
+            }
+            if (!r.open) return;
             const meeting = await loadMeeting(r.roomId);
             if (r.status === "awaiting_consent" && !r.egressId) {
               if (
