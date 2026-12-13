@@ -73,3 +73,22 @@ test("LiveKit attendance deduplicates delivery and rebuilds reconnect intervals 
   assert.equal((await Meeting.findOne({ roomId: meetingId }).lean())?.startedAt?.toISOString(), t0.toISOString());
   assert.equal(await MeetingAttendanceEvent.countDocuments({providerEventId:"leave-1"}),1);
 });
+
+test("admin CRUD safety rules protect the signed-in and active meeting records", async () => {
+  const admin = request.agent(app);
+  assert.equal((await post(admin, "/api/admin/auth/login", { email: "root@example.com", password: "long bootstrap password" }, true)).status, 200);
+  const selfDelete = await post(admin, "/api/admin/users/000000000000000000000000/delete", {}, true);
+  assert.equal(selfDelete.status, 404);
+  const selfId = (await User.findOne({ email: "root@example.com" }))!.id;
+  const selfDeleteActual = await post(admin, `/api/admin/users/${selfId}/delete`, {}, true);
+  assert.equal(selfDeleteActual.status, 400);
+  const roomId = randomUUID();
+  await Meeting.create({ roomId, hostUserId: selfId, title: "Active", status: "active", maxParticipants: 2 });
+  const blocked = await post(admin, `/api/admin/meetings/${roomId}/delete`, {}, true);
+  assert.equal(blocked.status, 409);
+  const settings = await admin.get("/api/admin/settings").expect(200);
+  assert.equal(settings.body.hasLocalPassword, true);
+  const mismatch = await post(admin, "/api/admin/settings/password", { currentPassword: "long bootstrap password", newPassword: "new password one", confirmPassword: "new password two" }, true);
+  assert.equal(mismatch.status, 400);
+  await Meeting.deleteOne({ roomId });
+});

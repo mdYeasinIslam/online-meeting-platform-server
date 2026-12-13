@@ -7,10 +7,12 @@ import type { configureGoogle } from "../auth/google.js";
 import { HttpError } from "../../shared/errors.js";
 import { establishAdminSession, requireAdmin } from "../auth/admin-session.js";
 import { saveSession } from "../auth/session.js";
-import { verifyPassword } from "../auth/password.js";
+import { hashPassword, verifyPassword } from "../auth/password.js";
 import { User, publicUser } from "../user/user.model.js";
 import { Meeting } from "../meeting/meeting.model.js";
-import { MeetingAttendance } from "../meeting/attendance.model.js";
+import { MeetingAttendance, MeetingAttendanceEvent } from "../meeting/attendance.model.js";
+import { JoinRequestCopy } from "../meeting/updated/join-request.modelCopy.js";
+import { ConversationEventCopy } from "../meeting/updated/conversation.modelCopy.js";
 import { RecordingCopy } from "../meeting/updated/recording.modelCopy.js";
 import type { RecordingServiceCopy } from "../meeting/updated/recording-serviceCopy.js";
 import {
@@ -31,6 +33,8 @@ const emailInput = z
   .email()
   .max(254)
   .transform((v) => v.toLowerCase());
+const objectIdInput = z.string().regex(/^[a-f\d]{24}$/i, "Invalid id.");
+const emptyBody = z.object({}).strict();
 export function adminRoutes(
   config: AppConfig,
   recordings: RecordingServiceCopy,
@@ -336,6 +340,32 @@ export function adminRoutes(
     }
     res.json({ user: { id: target.id, status } });
   });
+  router.post("/users/:userId/delete", async (req, res) => {
+    emptyBody.parse(req.body ?? {});
+    const userId = objectIdInput.parse(req.params.userId);
+    if (userId === req.adminUser!.id)
+      throw new HttpError(400, "You cannot delete your own admin account.");
+    const target = await User.findById(userId);
+    if (!target) throw new HttpError(404, "User not found.");
+    if (target.role === "admin" && target.status === "active")
+      await assertNotLastAdmin(target.id, config.adminEmails, "The last active admin cannot be deleted.");
+    const operationId = randomBytes(12).toString("hex");
+    const audit = await AdminAuditEvent.create({ action: "admin.user_deleted", actorUserId: req.adminUser!.id, targetType: "user", targetId: target.id, operationId, before: { role: target.role, status: target.status }, outcome: "pending" });
+    try {
+      await withAdminMutationLock(async () => {
+        const current = await User.findById(userId);
+        if (!current) throw new HttpError(404, "User not found.");
+        if (current.id === req.adminUser!.id) throw new HttpError(400, "You cannot delete your own admin account.");
+        if (current.role === "admin" && current.status === "active") await assertNotLastAdmin(current.id, config.adminEmails, "The last active admin cannot be deleted.");
+        await User.deleteOne({ _id: current._id });
+      });
+      await AdminAuditEvent.updateOne({ _id: audit._id }, { $set: { outcome: "succeeded" } });
+    } catch (error) {
+      await AdminAuditEvent.updateOne({ _id: audit._id }, { $set: { outcome: "failed", errorCode: error instanceof HttpError ? (error.code ?? `HTTP_${error.status}`) : "ADMIN_OPERATION_FAILED" } });
+      throw error;
+    }
+    res.json({ ok: true, deletedUserId: userId });
+  });
   router.post("/users/:userId/role", async (req, res) => {
     const { role } = z
       .object({ role: z.enum(["admin", "user"]) })
@@ -498,6 +528,38 @@ export function adminRoutes(
       throw error;
     }
   });
+  router.post("/meetings/:roomId/delete", async (req, res) => {
+    emptyBody.parse(req.body ?? {});
+    const roomId = z.string().min(1).max(200).parse(req.params.roomId);
+    const meeting = await Meeting.findOne({ roomId });
+    if (!meeting) throw new HttpError(404, "Meeting not found.");
+    if (meeting.status === "active" || meeting.status === "ending")
+      throw new HttpError(409, "Terminate the active meeting before deleting it.");
+    if (await RecordingCopy.exists({ roomId, open: true }))
+      throw new HttpError(409, "Wait for recording finalization before deleting the meeting.");
+    const operationId = randomBytes(12).toString("hex");
+    const audit = await AdminAuditEvent.create({ action: "admin.meeting_deleted", actorUserId: req.adminUser!.id, targetType: "meeting", targetId: roomId, operationId, outcome: "pending" });
+    try {
+      await withAdminMutationLock(async () => {
+        const current = await Meeting.findOne({ roomId });
+        if (!current) throw new HttpError(404, "Meeting not found.");
+        if (current.status === "active" || current.status === "ending") throw new HttpError(409, "Terminate the active meeting before deleting it.");
+        if (await RecordingCopy.exists({ roomId, open: true })) throw new HttpError(409, "Wait for recording finalization before deleting the meeting.");
+        await Promise.all([
+          MeetingAttendance.deleteMany({ meetingId: roomId }),
+          MeetingAttendanceEvent.deleteMany({ meetingId: roomId }),
+          JoinRequestCopy.deleteMany({ meetingId: roomId }),
+          ConversationEventCopy.deleteMany({ meetingId: roomId }),
+        ]);
+        await Meeting.deleteOne({ _id: current._id });
+      });
+      await AdminAuditEvent.updateOne({ _id: audit._id }, { $set: { outcome: "succeeded" } });
+    } catch (error) {
+      await AdminAuditEvent.updateOne({ _id: audit._id }, { $set: { outcome: "failed", errorCode: error instanceof HttpError ? (error.code ?? `HTTP_${error.status}`) : "ADMIN_OPERATION_FAILED" } });
+      throw error;
+    }
+    res.json({ ok: true, roomId });
+  });
   router.get("/participants", async (req, res) => {
     const page = pageInput(req.query.page),
       meetingId =
@@ -520,6 +582,15 @@ export function adminRoutes(
       total,
       hasMore: page * pageSize < total,
     });
+  });
+  router.post("/participants/:id/delete", async (req, res) => {
+    emptyBody.parse(req.body ?? {});
+    const id = objectIdInput.parse(req.params.id);
+    const row = await MeetingAttendance.findById(id);
+    if (!row) throw new HttpError(404, "Participant record not found.");
+    await MeetingAttendance.deleteOne({ _id: id });
+    await AdminAuditEvent.create({ action: "admin.attendance_deleted", actorUserId: req.adminUser!.id, targetType: "attendance", targetId: id, outcome: "succeeded" });
+    res.json({ ok: true, deletedId: id });
   });
   router.get("/recordings", async (req, res) => {
     const page = pageInput(req.query.page);
@@ -547,6 +618,22 @@ export function adminRoutes(
       total,
       hasMore: page * pageSize < total,
     });
+  });
+  router.post("/recordings/:id/access", async (req, res) => {
+    const { download } = z.object({ download: z.boolean().default(false) }).strict().parse(req.body ?? {});
+    const id = objectIdInput.parse(req.params.id);
+    const row = await RecordingCopy.findOne({ _id: id, status: "completed", deletedAt: null, deleting: false });
+    if (!row) throw new HttpError(404, "Completed recording not found.");
+    const operationId = randomBytes(12).toString("hex");
+    const audit = await AdminAuditEvent.create({ action: "admin.recording_accessed", actorUserId: req.adminUser!.id, targetType: "recording", targetId: id, operationId, after: { download }, outcome: "pending" });
+    try {
+      const url = await recordings.accessUrl(row, download);
+      await AdminAuditEvent.updateOne({ _id: audit._id }, { $set: { outcome: "succeeded" } });
+      res.json({ url, expiresIn: 300 });
+    } catch (error) {
+      await AdminAuditEvent.updateOne({ _id: audit._id }, { $set: { outcome: "failed", errorCode: error instanceof HttpError ? (error.code ?? `HTTP_${error.status}`) : "RECORDING_ACCESS_FAILED" } });
+      throw error;
+    }
   });
   router.post("/recordings/:id/delete", async (req, res) => {
     z.object({})
@@ -610,14 +697,27 @@ export function adminRoutes(
       hasMore: page * pageSize < total,
     });
   });
+  router.post("/settings/password", async (req, res) => {
+    const input = z.object({ currentPassword: z.string().min(1).max(128), newPassword: z.string().min(8).max(128), confirmPassword: z.string().min(8).max(128) }).strict().parse(req.body);
+    if (input.newPassword !== input.confirmPassword) throw new HttpError(400, "New passwords do not match.");
+    if (input.newPassword === input.currentPassword) throw new HttpError(400, "New password must be different from the current password.");
+    const admin = await User.findById(req.adminUser!.id).select("+passwordHash");
+    if (!admin || !(await verifyPassword(input.currentPassword, admin.passwordHash ?? undefined))) throw new HttpError(400, "Current password is incorrect.");
+    admin.passwordHash = await hashPassword(input.newPassword);
+    await admin.save();
+    await AdminAuditEvent.create({ action: "admin.password_changed", actorUserId: admin.id, targetType: "user", targetId: admin.id, outcome: "succeeded" });
+    res.json({ ok: true });
+  });
   router.get("/settings", async (_req, res) => {
     const admins = await User.find({ role: "admin", status: "active" })
       .select("displayName email createdAt")
       .lean();
+    const signedIn = await User.findById(_req.adminUser!.id).select("+passwordHash");
     res.json({
       adminEmails: config.adminEmails,
       admins,
       bootstrapConfigured: !!config.adminBootstrap,
+      hasLocalPassword: Boolean(signedIn?.passwordHash),
     });
   });
   return router;
@@ -626,7 +726,7 @@ export function adminRoutes(
 function escapeRegex(value: string) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
-async function assertNotLastAdmin(userId: string, allowlist: string[]) {
+async function assertNotLastAdmin(userId: string, allowlist: string[], message = "The last active admin cannot be disabled.") {
   const count = await User.countDocuments({
     _id: { $ne: userId },
     role: "admin",
@@ -634,5 +734,5 @@ async function assertNotLastAdmin(userId: string, allowlist: string[]) {
     email: { $in: allowlist },
   });
   if (!count)
-    throw new HttpError(409, "The last active admin cannot be disabled.");
+    throw new HttpError(409, message);
 }
